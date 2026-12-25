@@ -1,0 +1,5 @@
+*.c linguist-detectable=false
+*.h linguist-detectable=false
+Makefile linguist-detectable=false
+build/** linguist-generated=true
+*.o binary
