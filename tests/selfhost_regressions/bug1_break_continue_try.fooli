@@ -1,0 +1,52 @@
+# Regression test #1: break / continue inside try must unwind _fl_try_top
+
+fn test_break_try()
+    for i in 0..3
+        try
+            break
+        catch e
+            show "WRONG_BREAK: " + e
+        end
+    end
+    throw "after_break"
+end
+
+fn test_continue_try()
+    for i in 0..3
+        try
+            continue
+        catch e
+            show "WRONG_CONT: " + e
+        end
+    end
+    throw "after_cont"
+end
+
+fn test_nested_outer_kept()
+    try
+        for i in 0..2
+            try
+                break
+            catch e
+                show "WRONG_INNER: " + e
+            end
+        end
+        throw "outer_ok"
+    catch e
+        show "outer: " + e
+    end
+end
+
+try
+    test_break_try()
+catch e
+    show "break: " + e
+end
+
+try
+    test_continue_try()
+catch e
+    show "cont: " + e
+end
+
+test_nested_outer_kept()

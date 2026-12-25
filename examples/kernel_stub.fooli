@@ -1,0 +1,52 @@
+# kernel_stub.fooli — freestanding C99 kernel object stub (zero libc)
+
+const VGA_BASE: u64 = 0xB8000
+const VGA_ATTR: u8 = 0x0F
+const SCREEN_COLS: u32 = 80
+const SCREEN_ROWS: u32 = 25
+
+enum IrqState
+    Masked
+    Enabled
+end
+
+extern fn arch_halt()
+
+fn make_vga_entry(ch: u8, attr: u8) -> u16
+    return (ch as u16) | ((attr as u16) << 8)
+end
+
+fn pack_flags(a: bool, b: bool) -> u32
+    lo: u32 = (a as int) as u32
+    hi: u32 = ((b as int) as u32) << 1
+    return lo | hi
+end
+
+fn write_mmio_byte(addr: u64, offset: int, val: u8)
+    base: ptr = addr as ptr
+    if base == null -> return
+    target = ptr_add(base, offset)
+    poke8(target, val)
+end
+
+fn kernel_checksum(state: IrqState) -> u32
+    acc: u32 = 0b1010_0101
+    match state
+        case IrqState.Masked -> acc = acc ^ 0xFF
+        case IrqState.Enabled -> acc = acc | 0x0F00
+    end
+    acc = ~acc
+    acc = acc & 0xFFFF
+    return acc + (SCREEN_COLS * SCREEN_ROWS)
+end
+
+fn kernel_main() -> u32
+    entry = make_vga_entry(65, VGA_ATTR)
+    flags = pack_flags(true, false)
+    sum = kernel_checksum(IrqState.Enabled)
+    write_mmio_byte(VGA_BASE, 0, (entry & 0xFF) as u8)
+    if sum == 0
+        arch_halt()
+    end
+    return sum + flags + (peek32(VGA_BASE as ptr) & 0x01)
+end

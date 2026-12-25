@@ -1,0 +1,55 @@
+# tests/native/04_structs_ptrs.fooli — raw struct, raw union, methods, *T, addr_of, sizeof, peek/poke, ptr_add
+
+raw struct Counter
+    val: int
+    step: i32
+    fn bump()
+        self.val += self.step as int
+    end
+    fn get() -> int
+        return self.val
+    end
+end
+
+raw union Bits32
+    s: i32
+    u: u32
+    fn set_s(v: i32)
+        self.s = v
+    end
+    fn get_u() -> u32
+        return self.u
+    end
+end
+
+fn add_through_ptr(p: *int, delta: int)
+    *p += delta
+end
+
+c: Counter
+c.val = 10
+c.step = 5
+c.bump()
+c.bump()
+show c.get()
+show sizeof(Counter)
+
+b: Bits32
+b.set_s(-1)
+show b.get_u()
+
+x: int = 100
+px: *int = addr_of(x)
+add_through_ptr(px, 23)
+show x
+
+buf: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+base: ptr = addr_of(buf[0])
+poke32(base, 0x11223344)
+poke16(ptr_add(base, 4), 0x5566)
+poke8(ptr_add(base, 6), 0x77)
+poke8(ptr_add(base, 7), 0x88)
+show peek8(base)
+show peek16(ptr_add(base, 4))
+show peek32(base)
+show peek64(base)

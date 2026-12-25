@@ -1,0 +1,29 @@
+# tests/native/05_arrays_globals.fooli — fixed arrays [T; N], .data & .bss globals
+
+global g_init: int = 42
+global g_bss: int
+global g_msg: str = "global-ok"
+global g_arr: [i32; 4]
+
+fn bump_globals(n: int)
+    g_init += n
+    g_bss += n * 2
+    g_arr[2] = (g_init as i32)
+end
+
+show g_msg
+show g_init
+show g_bss
+bump_globals(8)
+show g_init
+show g_bss
+show g_arr[2]
+
+nums: [int; 5] = [10, 20, 30, 40, 50]
+nums[1] += 5
+sum: int = 0
+for i in 0..4
+    sum += nums[i]
+end
+show sum
+show len(nums)

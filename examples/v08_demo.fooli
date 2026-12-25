@@ -1,0 +1,311 @@
+# Foolish v0.8 demo: generics, lambdas + sort_by, raw union, multiline strings,
+# built-in JSON (RFC 8259), and multithreading with thread-safe FTM.
+
+# 1. Generic functions and structs
+fn clamp[T](val: T, lo: T, hi: T) -> T
+    if val < lo -> return lo
+    if val > hi -> return hi
+    return val
+end
+
+fn swap_pair[A, B](p: Pair[A, B]) -> Pair[B, A]
+    return Pair[B, A](p.second, p.first)
+end
+
+raw struct Pair[A, B]
+    first: A
+    second: B
+
+    fn get_first() -> A = self.first
+end
+
+struct Box[T]
+    value: T
+
+    fn get() -> T = self.value
+
+    fn set(v: T)
+        self.value = v
+    end
+end
+
+struct GNode[T]
+    val: T
+    next: GNode[T]
+end
+
+type IntBox = Box[int]
+type IntFn = fn(int) -> int
+
+# 2. Higher-order helper for lambdas + struct for sort_by
+fn apply_all(xs: int[], f: IntFn) -> int[]
+    out: int[] = []
+    for x in xs
+        push(out, f(x))
+    end
+    return out
+end
+
+struct Player
+    name: str
+    score: int
+end
+
+# 3. Raw union & packed raw union (fixed-size fields only)
+raw union Bits
+    as_u32: u32
+    as_i32: i32
+    bytes: [u8; 4]
+end
+
+packed raw struct PackedHead
+    tag: u8
+    val: u32
+end
+
+packed raw union PackedReg
+    head: PackedHead
+    bytes: [u8; 5]
+end
+
+# 4. Shared state for multithreading test
+global g_mtx: Mutex = null
+global g_counter: int = 0
+global g_tag_count: int = 0
+global g_last_tag: str = ""
+
+fn worker_job()
+    for i in 0..499
+        local_sum = zone
+            s = "w-{i}"
+            b = Box[int](i)
+            j = json_object()
+            json_set(j, "k", json_str(s))
+            json_set(j, "v", json_int(b.get()))
+            keep json_as_int(json_get(j, "v"))
+        end
+        mutex_lock(g_mtx)
+        defer mutex_unlock(g_mtx)
+        g_counter += 1
+        if local_sum % 100 == 0
+            g_tag_count += 1
+            g_last_tag = "tag-{local_sum}"
+        end
+    end
+end
+
+fn test_generics()
+    # Explicit and inferred generic function calls
+    assert clamp[int](15, 0, 10) == 10
+    assert clamp[int](-5, 0, 10) == 0
+    assert clamp(7, 0, 10) == 7
+    assert clamp(1.5, 0.0, 1.0) == 1.0
+    u: u32 = 250
+    assert clamp(u, 0, 100) == 100
+    assert clamp(0, u, 300) == 250
+
+    # Generic raw struct + explicit/inferred constructors + method
+    p1 = Pair[int, u8](10, 2)
+    assert p1.first == 10 and p1.second == 2
+    assert p1.get_first() == 10
+    p2 = Pair(42, 3.5)
+    p3 = swap_pair(p2)
+    assert p3.first == 3.5 and p3.second == 42
+
+    # Generic heap struct + alias + zone/keep + cycle GC
+    ib = IntBox(42)
+    assert ib.get() == 42
+    ib.set(99)
+    assert ib.get() == 99
+
+    kept_box = zone
+        tmp = Box[str]("kept-{7}")
+        keep tmp
+    end
+    assert kept_box.get() == "kept-7"
+
+    mem_set_auto_collect(false)
+    a = GNode[int](1, null)
+    b = GNode[int](2, null)
+    a.next = b
+    b.next = a
+    a = null
+    b = null
+    freed = mem_collect_cycles()
+    assert freed >= 2
+    mem_set_auto_collect(true)
+
+    show "generics: ok freed={freed}"
+end
+
+fn test_lambdas_and_sort()
+    sq = fn(x: int) -> int = x * x
+    assert sq(6) == 36
+
+    nums = [5, 2, 9, 1, 4]
+    inc = apply_all(nums, fn(x: int) -> int
+        return x + 1
+    end)
+    assert inc[0] == 6 and inc[3] == 2
+
+    sort_by(nums, fn(a: int, b: int) -> int = b - a)
+    assert nums[0] == 9 and nums[1] == 5 and nums[4] == 1
+
+    players = [Player("Cara", 50), Player("Bob", 80), Player("Alice", 80), Player("Dan", 20)]
+    sort_by(players, fn(a: Player, b: Player) -> int
+        if a.score != b.score -> return b.score - a.score
+        return ord(substr(a.name, 0, 1)) - ord(substr(b.name, 0, 1))
+    end)
+    assert players[0].name == "Alice"
+    assert players[1].name == "Bob"
+    assert players[2].name == "Cara"
+    assert players[3].name == "Dan"
+    show "lambdas_and_sort: ok top={players[0].name}"
+end
+
+fn test_unions_and_multiline()
+    u: Bits
+    assert u.as_u32 == 0
+    assert sizeof(Bits) == 4
+    u.as_u32 = 0x11223344
+    p = addr_of(u)
+    assert p != null
+    # Endian-independent check: all 4 byte values are present
+    sum_bytes = (u.bytes[0] as u32) + (u.bytes[1] as u32) + (u.bytes[2] as u32) + (u.bytes[3] as u32)
+    assert sum_bytes == (0x11 + 0x22 + 0x33 + 0x44)
+
+    pr: PackedReg
+    assert sizeof(PackedReg) == 5
+    pr.head.tag = 0x7F
+    pr.head.val = 0xAABBCCDD
+    assert pr.bytes[0] == 0x7F
+
+    who = "Foolish"
+    ver = 8
+    doc = """line1: {who}
+line2: v0.{ver}\t{{escaped}}
+line3: "quoted" \\ end"""
+    assert contains(doc, "line1: Foolish\nline2: v0.8\t{{escaped}}\nline3: \"quoted\" \\ end")
+    show "unions_and_multiline: ok sizeof_bits={sizeof(Bits)} sizeof_preg={sizeof(PackedReg)}"
+end
+
+fn test_json()
+    raw = """{{
+        "nullv": null,
+        "flag": true,
+        "num": 42,
+        "flt": 3.25e1,
+        "text": "hi\\n\\u0041\\uD83D\\uDE00",
+        "arr": [1, false, "ok"]
+    }}"""
+    j = json_parse(raw)
+    assert json_kind(j) == "object"
+    assert json_has(j, "num") and not json_has(j, "missing")
+    assert json_kind(json_get(j, "nullv")) == "null"
+    assert json_as_bool(json_get(j, "flag")) == true
+    assert json_as_int(json_get(j, "num")) == 42
+    assert json_as_float(json_get(j, "flt")) == 32.5
+    txt = json_as_str(json_get(j, "text"))
+    assert starts_with(txt, "hi\nA") and len(txt) == 8
+
+    arr = json_get(j, "arr")
+    assert json_kind(arr) == "array" and json_len(arr) == 3
+    assert json_as_int(json_at(arr, 0)) == 1
+    assert json_as_bool(json_at(arr, 1)) == false
+    assert json_as_str(json_at(arr, 2)) == "ok"
+
+    # Build JSON inside zone and keep it out
+    built = zone
+        o = json_object()
+        a = json_array()
+        json_push(a, json_int(10))
+        json_push(a, json_float(2.5))
+        json_push(a, json_null())
+        json_set(o, "items", a)
+        json_set(o, "name", json_str("v0.8"))
+        json_set(o, "active", json_bool(true))
+        keep o
+    end
+    s = json_stringify(built)
+    reparsed = json_parse(s)
+    assert json_as_str(json_get(reparsed, "name")) == "v0.8"
+    assert json_as_int(json_at(json_get(reparsed, "items"), 0)) == 10
+    assert json_as_bool(json_get(reparsed, "active")) == true
+
+    # Malformed JSON caught cleanly in try/catch without leaks
+    bad_inputs = ["", "[1,]", "{{\"a\":1,}}", "01", "123 trailing", "\"\\uD800\"", "\"bad\nline\""]
+    b_err = mem_stats()
+    caught = 0
+    for bad in bad_inputs
+        try
+            _ = json_parse(bad)
+        catch err
+            caught += 1
+        end
+    end
+    assert caught == len(bad_inputs)
+    a_err = mem_stats()
+    assert a_err.live_objects == b_err.live_objects
+    assert a_err.live_bytes == b_err.live_bytes
+
+    show "json: ok caught_bad={caught} out={s}"
+end
+
+fn test_threads()
+    g_mtx = mutex_new()
+    g_counter = 0
+    g_tag_count = 0
+    g_last_tag = ""
+
+    t1 = thread_spawn(worker_job)
+    t2 = thread_spawn(worker_job)
+    t3 = thread_spawn(fn()
+        for i in 0..499
+            mutex_lock(g_mtx)
+            defer mutex_unlock(g_mtx)
+            g_counter += 1
+            if i % 100 == 0
+                g_tag_count += 1
+                g_last_tag = "lam-{i}"
+            end
+        end
+    end)
+    t4 = thread_spawn(worker_job)
+
+    thread_join(t1)
+    thread_join(t2)
+    thread_join(t3)
+    thread_join(t4)
+
+    assert g_counter == 2000
+    assert g_tag_count == 20
+    assert len(g_last_tag) > 0
+    t1 = null
+    t2 = null
+    t3 = null
+    t4 = null
+    g_mtx = null
+    g_last_tag = ""
+    _ = mem_collect_cycles()
+    show "threads: ok counter={g_counter}"
+end
+
+fn main()
+    _ = mem_collect_cycles()
+    base = mem_stats()
+
+    test_generics()
+    test_lambdas_and_sort()
+    test_unions_and_multiline()
+    test_json()
+    test_threads()
+
+    _ = mem_collect_cycles()
+    end_s = mem_stats()
+    assert end_s.zone_bytes == 0
+    assert end_s.live_objects == base.live_objects
+    assert end_s.live_bytes == base.live_bytes
+    show "v08_demo complete! live={end_s.live_objects} bytes={end_s.live_bytes} zone={end_s.zone_bytes}"
+end
+
+main()

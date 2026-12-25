@@ -1,0 +1,137 @@
+# Foolish v2.1 native test: generics monomorphization + portable extended asm
+
+fn unused_gen[T](x: T) -> T
+    return x
+end
+
+fn clamp[T](v: T, lo: T, hi: T) -> T
+    if v < lo -> return lo
+    if v > hi -> return hi
+    return v
+end
+
+fn identity[T](x: T) -> T
+    return x
+end
+
+fn wrap_clamp[T](x: T, lo: T, hi: T) -> T
+    return clamp(identity(x), lo, hi)
+end
+
+fn fact_gen[T](n: T) -> T
+    if n <= (1 as T) -> return 1 as T
+    return n * fact_gen[T](n - (1 as T))
+end
+
+fn swap_pair_sum[A, B](a: A, b: B) -> int
+    return (a as int) * 10 + (b as int)
+end
+
+raw struct Pair[A, B]
+    first: A
+    second: B
+end
+
+fn pair_sum[A, B](p: Pair[A, B]) -> int
+    return (p.first as int) + (p.second as int)
+end
+
+packed raw struct PackedBox[T]
+    tag: u8
+    val: T
+end
+
+raw union RawVal[T]
+    v: T
+    bits: u64
+end
+
+raw struct ListNode[T]
+    val: T
+    next: *ListNode[T]
+end
+
+struct Box[T]
+    value: T
+
+    fn get() -> T
+        return self.value
+    end
+
+    fn set(v: T)
+        self.value = v
+    end
+end
+
+type IntBox = Box[int]
+
+struct GNode[T]
+    val: T
+    next: GNode[T]
+end
+
+fn sum_glist(head: GNode[int]) -> int
+    total = 0
+    cur = head
+    while cur != null
+        total += cur.val
+        cur = cur.next
+    end
+    return total
+end
+
+fn run_tests()
+    # 1. Generic functions: explicit, inferred, cross-generic, recursive
+    a: int = clamp[int](15, 0, 10)
+    b: int = clamp(-5, 0, 10)
+    c: u32 = clamp[u32](7 as u32, 1 as u32, 5 as u32)
+    d: int = wrap_clamp(4, 1, 9)
+    f5: int = fact_gen[int](5)
+    f6: u64 = fact_gen[u64](6 as u64)
+    sp: int = swap_pair_sum(3, 7)
+    show "fn: {a} {b} {c} {d} {f5} {f6} {sp}"
+
+    # 2. Generic raw struct, packed raw struct, raw union, constructors
+    p1 = Pair[int, u8](10, 2 as u8)
+    p2 = Pair(42, 3.5)
+    show "pair: {p1.first} {p1.second} {pair_sum(p1)} {p2.first} {p2.second}"
+
+    pb = PackedBox[u32](9 as u8, 12345 as u32)
+    show "packed: {pb.tag} {pb.val} {sizeof(PackedBox[u32])}"
+
+    ru: RawVal[u32]
+    ru.bits = 0
+    ru.v = 0x12345678 as u32
+    show "union: {ru.v} {ru.bits & 0xFFFFFFFF}"
+
+    # 3. Raw linked list generic
+    n2 = ListNode[int](20, null)
+    n1 = ListNode[int](10, addr_of(n2))
+    rsum = 0
+    rp: *ListNode[int] = addr_of(n1)
+    while rp != null
+        rsum += rp.val
+        rp = rp.next
+    end
+    show "rawlist: {rsum}"
+
+    # 4. Heap generic struct, type alias, methods, self-referential GNode[T]
+    bx = IntBox(77)
+    g1 = bx.get()
+    bx.set(99)
+    g2 = bx.get()
+    show "box: {g1} {g2}"
+
+    ghead = GNode[int](5, GNode[int](15, GNode[int](25, null)))
+    show "glist: {sum_glist(ghead)}"
+
+    # 5. Portable extended asm barrier/constraints
+    acc: u64 = 1234
+    inp: u64 = 5678
+    out_slot: u64 = 0
+    asm("", out("=r", out_slot), inout("+r", acc), in("r", inp), clobber("memory"), clobber("cc"))
+    _ = out_slot
+    show "asm: {acc}"
+end
+
+run_tests()

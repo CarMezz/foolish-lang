@@ -1,0 +1,110 @@
+# v03_demo.fooli — demonstrates all Foolish v0.3 features
+
+import "v03_lib.fooli"
+import "v03_lib.fooli"   # duplicate import is safely ignored
+
+fn state_label(s: State) -> str
+    match s
+        case State.Idle -> return "waiting"
+        case State.Run -> return "active"
+        case State.Dead
+            return "defeated"
+    end
+    return "unknown"
+end
+
+t0 = time_ms()
+
+# 1. Structs, methods, Player[], chaining with indices
+p1 = Player("Ada", 100, State.Idle, [])
+p1.add_item("bow")
+p1.add_item("key")
+
+p2: Player
+p2.name = "Grace"
+p2.hp = clamp(150, 0, 120)
+
+players: Player[] = [p1, p2]
+players[0].hit(35)
+show "p1: {players[0].name} hp={players[0].hp} state={players[0].state} ({state_label(players[0].state)}) alive={players[0].is_alive()} items={join(players[0].items, ",")}"
+show "p2: {p2.name} hp={p2.hp} state={p2.state}"
+
+# 2. Maps (map[K, V]) and built-ins
+scores: map[str, int]
+scores["Ada"] = 100
+scores["Grace"] = 200
+scores["Ada"] = 150
+show "map len={len(scores)} has_ada={has(scores, "Ada")} ada={scores["Ada"]}"
+ks = keys(scores)
+show "keys count={len(ks)}"
+show "del_grace={del(scores, "Grace")} del_again={del(scores, "Grace")} len_after={len(scores)}"
+
+roster: map[int, Player]
+roster[1] = p1
+roster[1].hit(10)
+show "roster[1].hp={roster[1].hp}"
+
+# 3. Match on str and int
+cmds = ["start", "noop", "quit"]
+for cmd in cmds
+    match cmd
+        case "start" -> show "match: Go!"
+        case "quit"
+            show "match: Bye"
+        else -> show "match: Unknown({cmd})"
+    end
+end
+
+# 4. Break & continue (including inside match inside a loop)
+evens: int[] = []
+for i in 1..10
+    if i % 2 != 0 -> continue
+    if i > 6 -> break
+    push(evens, i)
+end
+show "evens len={len(evens)} last={evens[len(evens) - 1]}"
+
+# 5. try / catch / throw (including standard runtime errors)
+try
+    throw "custom boom"
+catch err
+    show "caught throw: {err}"
+end
+
+try
+    x = scores["missing"]
+    show x
+catch err
+    show "caught map: {err}"
+end
+
+try
+    x = 10 / 0
+    show x
+catch err
+    show "caught div0: {err}"
+end
+
+try
+    data = read_file("no_such_v03_cfg.txt")
+    show data
+catch err
+    show "caught read: {contains(err, "cannot open file")}"
+end
+
+# 6. String stdlib
+raw = "  alpha,beta,gamma  "
+trimmed = trim(raw)
+parts = split(trimmed, ",")
+show "trim='{trimmed}' join='{join(parts, "|")}' replace='{replace(trimmed, "beta", "BETA")}'"
+show "starts={starts_with(trimmed, "alpha")} ends={ends_with(trimmed, "gamma")} idx={index_of(trimmed, "beta")} sub='{substr(trimmed, 6, 4)}'"
+
+# 7. Math stdlib
+show "abs={abs(-7)}/{abs(-2.5)} min={min(3, 9)}/{min(2.5, 4)} max={max(3, 9)}/{max(2.5, 4)} sqrt={sqrt(9.0)} pow={pow(2.0, 5.0)}"
+
+# 8. System & CLI
+cli = args()
+show "args_count={len(cli)} args='{join(cli, ",")}'"
+show "env_missing='{env("FOOLISH_NO_SUCH_ENV_12345")}'"
+t1 = time_ms()
+show "elapsed_ok={t1 >= t0}"

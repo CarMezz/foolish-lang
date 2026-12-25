@@ -1,0 +1,271 @@
+# Foolish v2.2.0 comprehensive feature test suite
+
+interface Greeter
+    fn greet(who: str) -> str
+end
+
+interface Measurable
+    fn score() -> int
+end
+
+struct BaseItem implements Greeter
+    label_txt: str
+    fn greet(who: str) -> str
+        return self.label_txt + " " + who
+    end
+end
+
+struct FancyItem extends BaseItem implements Measurable
+    bonus: int
+    fn greet(who: str) -> str
+        return super.greet(who) + "!"
+    end
+    fn score() -> int
+        return self.bonus * 10
+    end
+end
+
+struct Robot implements Greeter, Measurable
+    id: int
+    fn greet(who: str) -> str
+        return "BEEP#{self.id} " + who
+    end
+    fn score() -> int
+        return self.id + 100
+    end
+end
+
+struct CounterBox
+    val: int
+end
+
+global g_greeter: Greeter = null
+global g_scores: int[]
+global g_lookup: map[str, int]
+global g_box: CounterBox = null
+global g_log: str = ""
+
+fn append_log(s: str)
+    g_log = g_log + s
+end
+
+fn call_greeter(g: Greeter, who: str) -> str
+    return g.greet(who)
+end
+
+fn test_interfaces()
+    b = BaseItem("Hi")
+    f = FancyItem("Hello", 7)
+    r = Robot(42)
+
+    g_greeter = f
+    assert g_greeter != null
+    assert g_greeter.greet("World") == "Hello World!"
+
+    gs: Greeter[] = [b, f, r]
+    assert gs[0].greet("A") == "Hi A"
+    assert gs[1].greet("B") == "Hello B!"
+    assert gs[2].greet("C") == "BEEP#42 C"
+    assert call_greeter(f, "Test") == "Hello Test!"
+
+    ms: map[str, Measurable]
+    ms["f"] = f
+    ms["r"] = r
+    assert ms["f"].score() == 70
+    assert ms["r"].score() == 142
+
+    # Null interface check and catchable dereference
+    ng: Greeter = null
+    assert ng == null
+    caught = false
+    try
+        s = ng.greet("X")
+        assert len(s) >= 0
+    catch _e
+        caught = true
+    end
+    assert caught
+
+    # Zone promotion of interface fat pointer (auto-promoted on escape)
+    promoted: Greeter = null
+    zone
+        tmp = Robot(99)
+        promoted = tmp
+    end
+    assert promoted != null
+    assert promoted.greet("Z") == "BEEP#99 Z"
+
+    # Global list, map, struct
+    g_scores = [10, 20, 30]
+    push(g_scores, 40)
+    assert len(g_scores) == 4 and g_scores[3] == 40
+    g_lookup["hp"] = 20
+    g_lookup["food"] = 18
+    assert g_lookup["hp"] == 20 and g_lookup["food"] == 18
+    g_box = CounterBox(123)
+    assert g_box.val == 123
+end
+
+fn helper_return_try_finally() -> int
+    try
+        append_log("R")
+        return 77
+    finally
+        append_log("F")
+    end
+end
+
+fn helper_throw_try_finally()
+    try
+        append_log("T")
+        throw "boom"
+    finally
+        append_log("E")
+    end
+end
+
+fn test_finally_and_loops()
+    g_log = ""
+    try
+        append_log("A")
+    finally
+        append_log("B")
+    end
+    assert g_log == "AB"
+
+    g_log = ""
+    rv = helper_return_try_finally()
+    assert rv == 77
+    assert g_log == "RF"
+
+    g_log = ""
+    caught = false
+    try
+        helper_throw_try_finally()
+    catch _err
+        append_log("C")
+        caught = true
+    end
+    assert caught and g_log == "TEC"
+
+    # break inside try...finally inside loop
+    g_log = ""
+    i = 0
+    while i < 5
+        try
+            append_log("b")
+            if i == 1
+                break
+            end
+        catch _e
+            append_log("x")
+        finally
+            append_log("f")
+        end
+        i += 1
+    end
+    assert i == 1 and g_log == "bfbf"
+
+    # continue inside try...finally (no catch) inside loop
+    g_log = ""
+    sum = 0
+    j = 0
+    while j < 4
+        j += 1
+        try
+            if j == 2
+                continue
+            end
+            sum += j
+        finally
+            append_log("c")
+        end
+    end
+    assert sum == 8 and g_log == "cccc"
+
+    # Nested try/finally inside loop with break
+    g_log = ""
+    k = 0
+    while k < 3
+        try
+            try
+                if k == 0 -> break
+            finally
+                append_log("1")
+            end
+        finally
+            append_log("2")
+        end
+        k += 1
+    end
+    assert g_log == "12"
+end
+
+fn near(a: float, b: float, eps: float) -> bool
+    return fabs(a - b) < eps
+end
+
+fn test_builtins()
+    assert near(asin(0.5), 0.5235987756, 1e-6)
+    assert near(acos(0.5), 1.0471975512, 1e-6)
+    assert near(sinh(0.0), 0.0, 1e-9)
+    assert near(cosh(0.0), 1.0, 1e-9)
+    assert near(tanh(0.0), 0.0, 1e-9)
+    assert near(log2(8.0), 3.0, 1e-9)
+    assert near(log10(1000.0), 3.0, 1e-9)
+    assert near(cbrt(27.0), 3.0, 1e-9)
+    assert near(hypot(3.0, 4.0), 5.0, 1e-9)
+
+    z = 0.0
+    nan_v = z / z
+    inf_v = 1.0 / z
+    assert is_nan(nan_v)
+    assert not is_nan(1.5)
+    assert is_inf(inf_v)
+    assert not is_inf(1.5)
+
+    t0 = time_us()
+    t1 = time_us()
+    assert t1 >= t0
+    n0 = time_ns()
+    n1 = time_ns()
+    assert n1 >= n0
+
+    s = "Foolish!"
+    assert char_at(s, 0) == 70
+    assert char_at(s, 7) == 33
+    oob = false
+    try
+        _c = char_at(s, 99)
+        assert _c == 0
+    catch _e
+        oob = true
+    end
+    assert oob
+
+    h1 = str_hash("minecraft")
+    h2 = str_hash("minecraft")
+    h3 = str_hash("foolish")
+    assert h1 == h2
+    assert h1 != h3
+
+    v: u64 = 0x0123456789ABCDEF
+    assert rotr64(rotl64(v, 13), 13) == v
+    assert rotl64(v, 4) == 0x123456789ABCDEF0
+
+    buf = mem_alloc(16)
+    defer mem_free(buf)
+    poke_f32(buf, 3.25)
+    assert near(peek_f32(buf), 3.25, 1e-6)
+    poke_f64(buf, 123456.7890123)
+    assert near(peek_f64(buf), 123456.7890123, 1e-9)
+end
+
+fn main()
+    test_interfaces()
+    test_finally_and_loops()
+    test_builtins()
+    show "V22_FULL_PASS"
+end
+
+main()

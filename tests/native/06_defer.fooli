@@ -1,0 +1,25 @@
+# tests/native/06_defer.fooli — defer LIFO ordering, return value preservation, break/continue
+
+fn test_return() -> int
+    x: int = 10
+    defer x = 99
+    defer show "d2"
+    defer show "d1"
+    return x
+end
+
+fn test_loop()
+    for i in 0..3
+        defer show "iter={i}"
+        if i == 1 -> continue
+        if i == 2 -> break
+        show "body={i}"
+    end
+end
+
+r = test_return()
+show r
+test_loop()
+defer show "outer-last"
+defer show "outer-first"
+show "main-body"

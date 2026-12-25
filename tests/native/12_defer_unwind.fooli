@@ -1,0 +1,189 @@
+# tests/native/12_defer_unwind.fooli — v2.0d hosted parity test:
+# defer unwinding on throw / div0 / mod0 / INT64_MIN / -1 / continue / break / return / nested try,
+# 100000-iteration try/catch + defer stress loop, show interpolation evaluation order,
+# and catching T[] OOB / pop() empty / missing map[K, V] keys (with key name in error).
+
+global g_log: int = 0
+global g_stress: int = 0
+
+fn push_event(code: int)
+    g_log = g_log * 10 + code
+end
+
+fn throw_with_defers()
+    defer push_event(1)
+    defer push_event(2)
+    push_event(3)
+    throw "boom"
+end
+
+fn div_with_defer(a: int, b: int) -> int
+    defer push_event(4)
+    return a / b
+end
+
+fn mod_with_defer(a: int, b: int) -> int
+    defer push_event(5)
+    return a % b
+end
+
+fn return_in_try_with_defers(flag: bool) -> int
+    defer push_event(1)
+    try
+        defer push_event(2)
+        if flag
+            return 42
+        end
+        throw "inner"
+    catch _e
+        push_event(3)
+    end
+    return 7
+end
+
+fn loop_defer_unwind()
+    for i in 0..4
+        defer push_event(i + 1)
+        if i == 1 -> continue
+        if i == 2 -> break
+    end
+end
+
+fn nested_try_defer()
+    try
+        defer push_event(1)
+        try
+            defer push_event(2)
+            throw "deep"
+        catch _e1
+            push_event(3)
+            throw "rethrow"
+        end
+    catch _e2
+        push_event(4)
+    end
+end
+
+fn stress_step(i: int) -> int
+    defer g_stress += 1
+    if (i % 2) == 0
+        throw "tick"
+    end
+    return i
+end
+
+fn side_effect() -> int
+    show "side-before"
+    return 123
+end
+
+# 1. defer unwind on throw
+g_log = 0
+try
+    throw_with_defers()
+catch e
+    show "t1:{e}:{g_log}"
+end
+
+# 2. defer unwind on div/0, mod/0, INT64_MIN / -1
+g_log = 0
+try
+    _ = div_with_defer(10, 0)
+catch _e
+    show "t2_div0:{g_log}"
+end
+
+g_log = 0
+try
+    _ = mod_with_defer(10, 0)
+catch _e
+    show "t3_mod0:{g_log}"
+end
+
+g_log = 0
+imin: int = -9223372036854775807 - 1
+try
+    _ = div_with_defer(imin, -1)
+catch _e
+    show "t4_divov:{g_log}"
+end
+
+# 3. defer in loops (continue/break)
+g_log = 0
+loop_defer_unwind()
+show "t5_loop:{g_log}"
+
+# 4. nested try/catch with defer
+g_log = 0
+nested_try_defer()
+show "t6_nested:{g_log}"
+
+# 5. return inside try with outer and inner defer
+g_log = 0
+rc_ret = return_in_try_with_defers(true)
+show "t7_ret:{rc_ret}:{g_log}"
+
+# Also verify outer defer frame is NOT dangling after return_in_try_with_defers
+g_log = 0
+try
+    rc_ret2 = return_in_try_with_defers(false)
+    show "t7_no_ret:{rc_ret2}:{g_log}"
+catch _e
+    show "t7_unexpected"
+end
+
+# 6. 100000-iteration try/catch + defer stress loop
+g_stress = 0
+caught_cnt: int = 0
+for i in 0..99999
+    try
+        _ = stress_step(i)
+    catch _e
+        caught_cnt += 1
+    end
+end
+show "t8_stress:{g_stress}:{caught_cnt}"
+
+# 7. show interpolation evaluation order (side_effect output strictly before "ok ...")
+show "ok {side_effect()}"
+
+# 8. catching T[] OOB, pop() empty, and missing map[str, int] / map[int, str] keys
+xs: int[] = [10, 20]
+oob_ok = false
+try
+    _ = xs[5]
+catch _e
+    oob_ok = true
+end
+show "t9_oob:{oob_ok}"
+
+empty_xs: int[] = []
+pop_ok = false
+try
+    _ = pop(empty_xs)
+catch _e
+    pop_ok = true
+end
+show "t10_pop:{pop_ok}"
+
+sm: map[str, int]
+sm["alpha"] = 1
+sm_ok = false
+try
+    _ = sm["missing_key"]
+catch e
+    sm_ok = contains(e, "missing_key")
+end
+show "t11_map_str:{sm_ok}"
+
+im: map[int, str]
+im[7] = "seven"
+im_ok = false
+try
+    _ = im[999]
+catch e
+    im_ok = contains(e, "999")
+end
+show "t12_map_int:{im_ok}"
+
+show "v20d-defer-unwind-ok"

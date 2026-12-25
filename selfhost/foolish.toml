@@ -1,0 +1,5 @@
+# Foolish v1.2a self-hosted compiler configuration
+name = "foolish_selfhost"
+entry = "main.fooli"
+output = "../build/foolish_s1"
+freestanding = false

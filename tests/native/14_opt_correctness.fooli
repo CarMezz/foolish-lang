@@ -1,0 +1,122 @@
+# Foolish v2.1 native test: IR & x86_64 optimizer correctness
+
+global g_log: int = 0
+
+fn volatile_test(seed: int) -> int
+    cell: int = seed
+    p: *int = addr_of(cell)
+    volatile_store(p, seed + 7)
+    compiler_barrier()
+    v1 = volatile_load(p)
+    volatile_store(p, v1 * 2)
+    compiler_barrier()
+    return volatile_load(p)
+end
+
+fn algebraic(x: int) -> int
+    a = x + 0
+    b = a - 0
+    c = b * 1
+    d = c | 0
+    e = d ^ 0
+    f = e - e
+    g = e * 0
+    h = e & 0
+    return e + f + g + h
+end
+
+fn strength_signed(x: int) -> int
+    p2 = x * 2
+    p8 = x * 8
+    p16 = x * 16
+    return p2 + p8 + p16
+end
+
+fn strength_unsigned(u: u64) -> u64
+    q4 = u / (4 as u64)
+    q8 = u / (8 as u64)
+    r8 = u % (8 as u64)
+    r16 = u % (16 as u64)
+    return q4 + q8 + r8 + r16
+end
+
+fn const_branch(flag: bool) -> int
+    dead = 10 * 20 + 30
+    _ = dead
+    if true
+        if flag -> return 42
+        return 7
+    else
+        return 999
+    end
+    return 1234
+end
+
+fn hot_loop(n: int) -> int
+    acc = 0
+    i = 0
+    while i < n
+        acc = (acc + (i * 3) ^ (i & 7)) & 0xFFFFFFF
+        i += 1
+    end
+    return acc
+end
+
+fn check_traps()
+    # Division by zero must NOT be constant-folded away inside try/catch!
+    try
+        defer g_log = g_log * 10 + 1
+        z = 0
+        x = 100 / z
+        show "bad_div: {x}"
+    catch e
+        show "div0: {e}"
+    end
+
+    try
+        defer g_log = g_log * 10 + 2
+        z = 0
+        x = 100 % z
+        show "bad_mod: {x}"
+    catch e
+        show "mod0: {e}"
+    end
+
+    try
+        defer g_log = g_log * 10 + 3
+        a: int = -9223372036854775807 - 1
+        b: int = -1
+        c = a / b
+        show "bad_ov: {c}"
+    catch e
+        show "ov: {e}"
+    end
+
+    # Literal constant /0 and %0 inside try/catch must also survive optimizer!
+    try
+        defer g_log = g_log * 10 + 4
+        c = 10 / 0
+        show "bad_ldiv: {c}"
+    catch e
+        show "ldiv0: {e}"
+    end
+end
+
+fn run_tests()
+    cf = ((12 + 30) * 2 - 4) >> 2
+    cb = const_branch(true)
+    cb2 = const_branch(false)
+    alg = algebraic(17)
+    ss = strength_signed(5)
+    su = strength_unsigned(53 as u64)
+    vt = volatile_test(10)
+    hl = hot_loop(1000)
+    show "fold: {cf} {cb} {cb2} {alg}"
+    show "str: {ss} {su}"
+    show "vol: {vt}"
+    show "loop: {hl}"
+    check_traps()
+    show "log: {g_log}"
+end
+
+run_tests()

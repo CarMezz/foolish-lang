@@ -1,0 +1,140 @@
+# Foolish v2.3.0 feature tests: init (<clinit>), synchronized, reflection lite, UTF-16 interop, byte strings
+
+interface Named
+    fn get_name() -> str
+end
+
+struct Entity implements Named
+    kind: str
+    fn get_name() -> str = self.kind
+end
+
+struct Zombie extends Entity
+    armored: bool
+    fn get_name() -> str = "Zombie(" + self.kind + ")"
+end
+
+global g_order: str = ""
+global g_table: map[str, int]
+global g_count: int = 0
+global g_mtx: Mutex = null
+
+init
+    g_order = g_order + "I1"
+    g_table["diamond"] = 56
+    g_table["gold"] = 41
+    g_mtx = mutex_new()
+end
+
+init
+    g_order = g_order + "I2"
+end
+
+fn test_sync_and_unwind()
+    synchronized(g_mtx)
+        g_count += 10
+    end
+    assert g_count == 10
+
+    caught = false
+    try
+        synchronized(g_mtx)
+            g_count += 5
+            throw "inside sync"
+        end
+    catch _e
+        caught = true
+    end
+    assert caught and g_count == 15
+
+    # If previous throw failed to unlock g_mtx, next synchronized would deadlock!
+    synchronized(g_mtx)
+        g_count += 1
+    end
+    assert g_count == 16
+
+    i = 0
+    while i < 5
+        synchronized(g_mtx)
+            i += 1
+            if i == 2 -> continue
+            g_count += 1
+            if i == 4 -> break
+        end
+    end
+    assert i == 4 and g_count == 19
+end
+
+fn test_reflection()
+    z = Zombie("undead", true)
+    e: Entity = z
+    n: Named = z
+    assert type_name(e) == "Zombie"
+    assert type_name(n) == "Zombie"
+    # Base-class ref converted to interface must STILL dynamically dispatch to Zombie.get_name()!
+    ne_via_base: Named = e
+    assert ne_via_base.get_name() == "Zombie(undead)"
+    assert type_id(e) > 0
+    assert type_id(e) == type_id(n)
+    base = Entity("plain")
+    assert type_name(base) == "Entity"
+    assert type_id(base) != type_id(e)
+    ne: Entity = null
+    assert type_name(ne) == "null"
+    assert type_id(ne) == 0
+    nn: Named = null
+    assert type_name(nn) == "null"
+    assert type_id(nn) == 0
+    assert type_name(42) == "int"
+    assert type_name("hi") == "str"
+    assert type_id(42) != type_id("hi")
+end
+
+fn test_utf16_and_bytes()
+    # UTF-8 bytes for "A" + U+00E9 ("é": C3 A9) + U+1F600 (F0 9F 98 80)
+    ub = mem_alloc(7)
+    defer mem_free(ub)
+    poke8(ub, 0x41)
+    poke8(ptr_add(ub, 1), 0xC3)
+    poke8(ptr_add(ub, 2), 0xA9)
+    poke8(ptr_add(ub, 3), 0xF0)
+    poke8(ptr_add(ub, 4), 0x9F)
+    poke8(ptr_add(ub, 5), 0x98)
+    poke8(ptr_add(ub, 6), 0x80)
+    s = from_utf8_bytes(ub, 7)
+    # 'A' (1) + 'é' (1) + U+1F600 (surrogate pair = 2) = 4 UTF-16 code units
+    assert utf16_len(s) == 4
+    assert utf16_at(s, 0) == 0x0041
+    assert utf16_at(s, 1) == 0x00E9
+    assert utf16_at(s, 2) == 0xD83D
+    assert utf16_at(s, 3) == 0xDE00
+    oob = false
+    try
+        _u = utf16_at(s, 4)
+        assert _u == 0
+    catch _e
+        oob = true
+    end
+    assert oob
+
+    buf = mem_alloc(5)
+    defer mem_free(buf)
+    poke8(buf, 77)
+    poke8(ptr_add(buf, 1), 67)
+    poke8(ptr_add(buf, 2), 49)
+    poke8(ptr_add(buf, 3), 50)
+    poke8(ptr_add(buf, 4), 33)
+    built = from_utf8_bytes(buf, 5)
+    assert built == "MC12!"
+end
+
+fn main()
+    assert g_order == "I1I2"
+    assert g_table["diamond"] == 56 and g_table["gold"] == 41
+    test_sync_and_unwind()
+    test_reflection()
+    test_utf16_and_bytes()
+    show "V23_FEATURES_PASS"
+end
+
+main()

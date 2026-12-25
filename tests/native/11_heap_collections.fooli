@@ -1,0 +1,199 @@
+# tests/native/11_heap_collections.fooli — v2.0c hosted native test:
+# heap structs + methods + linked lists, dynamic str ops + match + interpolation,
+# T[] (int[], u8[], str[], Struct[], int[][], push/pop/slice/reverse/sort/for-each),
+# map[str, int] + map[int, str], try/catch/throw, file I/O, and args().
+
+enum Color
+    Red
+    Green
+    Blue
+end
+
+struct Node
+    val: int
+    next: Node
+end
+
+struct Counter
+    tag: str
+    count: int
+
+    fn bump(delta: int) -> int
+        self.count += delta
+        return self.count
+    end
+
+    fn describe() -> str
+        return "{self.tag}={self.count}"
+    end
+end
+
+fn sum_list(xs: Node) -> int
+    acc: int = 0
+    cur = xs
+    while cur != null
+        acc += cur.val
+        cur = cur.next
+    end
+    return acc
+end
+
+fn classify_word(w: str) -> int
+    match w
+        case "alpha" -> return 1
+        case "beta"  -> return 2
+        else         -> return 99
+    end
+end
+
+# 1. Heap struct, linked list, null checks, methods
+n3 = Node(30, null)
+n2 = Node(20, n3)
+n1 = Node(10, n2)
+show sum_list(n1)
+show n3.next == null
+show n1 != null
+
+c = Counter("hits", 5)
+show c.bump(7)
+show c.describe()
+
+# 2. Dynamic strings, concatenation, equality, match, interpolation, builtins
+s1: str = "  Hello, Foolish v2.0c!  "
+st = trim(s1)
+show st
+show len(st)
+show starts_with(st, "Hello")
+show ends_with(st, "v2.0c!")
+show contains(st, "Foolish")
+show index_of(st, "Foolish")
+show substr(st, 7, 7)
+show replace(st, "Hello", "Hi")
+show upper("abC")
+show lower("ABc")
+show "foo" + "-" + "bar"
+show ("ab" + "c") == "abc"
+show ("ab" + "c") != "abd"
+show classify_word("alpha")
+show classify_word("beta")
+show classify_word("gamma")
+
+parts = split("red,green,blue", ",")
+show len(parts)
+show join(parts, "|")
+show ord("A")
+show chr(66)
+
+n_val = to_int("12345")
+show n_val + 1
+show to_str(n_val)
+show to_str(true)
+show to_str(Color.Green)
+col_s = "color={Color.Blue}"
+show col_s
+show to_hex(0xABCD as u64)
+show to_bin(10 as u64)
+
+# Multi-line triple-quoted string
+ml = """line1
+line2"""
+show len(ml)
+
+# Interpolation assigned to a variable
+interp_var = "sum={sum_list(n1)}:{c.tag}"
+show interp_var
+
+# 3. Dynamic lists T[] (int[], u8[], str[], Struct[], int[][])
+nums: int[] = [30, 10, 40, 20]
+push(nums, 5)
+show len(nums)
+show pop(nums)
+sort(nums)
+for v in nums
+    show v
+end
+sub = slice(nums, 1, 3)
+show len(sub)
+show sub[0]
+show sub[1]
+reverse(sub)
+show sub[0]
+show sub[1]
+
+bs: u8[] = [1, 2, 255]
+push(bs, 7 as u8)
+show len(bs)
+show bs[2] as int
+show bs[3] as int
+
+strs: str[] = ["pear", "apple", "fig"]
+sort(strs)
+show join(strs, ",")
+
+cs: Counter[] = []
+push(cs, Counter("a", 1))
+push(cs, Counter("b", 2))
+show cs[0].count
+show cs[1].bump(10)
+
+grid: int[][] = [[1, 2], [3, 4]]
+push(grid, [5, 6])
+for gi, row in grid
+    show "{gi}:{row[0]},{row[1]}"
+end
+
+# 4. Maps (map[str, int] and map[int, str])
+scores: map[str, int]
+scores["alice"] = 10
+scores["bob"] = 25
+scores["carol"] = 15
+show len(scores)
+show has(scores, "bob")
+show has(scores, "dave")
+show scores["alice"]
+scores["alice"] = scores["alice"] + 5
+show scores["alice"]
+show del(scores, "bob")
+show len(scores)
+ks = keys(scores)
+sort(ks)
+show join(ks, ",")
+
+id_map: map[int, str]
+id_map[7] = "seven"
+id_map[42] = "answer"
+show id_map[7]
+show id_map[42]
+clear(id_map)
+show len(id_map)
+
+# 5. try/catch/throw
+caught: str = ""
+try
+    _ = to_int("not-a-number")
+catch _err
+    caught = "caught"
+end
+show caught
+
+# 6. File I/O (text & binary) and args()
+tmp_txt = "foolish_v20c_tmp.txt"
+tmp_bin = "foolish_v20c_tmp.bin"
+show write_file(tmp_txt, "hello-file")
+show file_exists(tmp_txt)
+show read_file(tmp_txt)
+show remove_file(tmp_txt)
+show file_exists(tmp_txt)
+
+raw_b: u8[] = [0x46 as u8, 0x4C as u8, 0x00 as u8, 0x7F as u8]
+show write_bytes(tmp_bin, raw_b)
+rd_b = read_bytes(tmp_bin)
+show len(rd_b)
+show rd_b[0] as int
+show rd_b[2] as int
+show rd_b[3] as int
+show remove_file(tmp_bin)
+
+argv = args()
+show len(argv) >= 0
+show "v20c-collections-ok"

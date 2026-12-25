@@ -1,0 +1,45 @@
+# Foolish v0.8 freestanding kernel module:
+# raw union, packed raw union, generic fn[T], raw struct Pair[A, B], non-capturing lambda.
+
+type Handler = fn(u32) -> u32
+
+fn clamp[T](val: T, lo: T, hi: T) -> T
+    if val < lo -> return lo
+    if val > hi -> return hi
+    return val
+end
+
+raw struct Pair[A, B]
+    first: A
+    second: B
+end
+
+raw union Reg32
+    raw_val: u32
+    bytes: [u8; 4]
+end
+
+packed raw union PackedDesc
+    wide: u32
+    bytes: [u8; 4]
+end
+
+fn apply_handler(val: u32, cb: Handler) -> u32
+    return cb(val)
+end
+
+fn kernel_v08_entry(seed: u32) -> u32
+    assert sizeof(Reg32) == 4
+    assert sizeof(PackedDesc) == 4
+
+    reg: Reg32
+    reg.raw_val = seed
+    p = Pair[u32, u8](reg.raw_val, reg.bytes[0])
+    clamped = clamp[u32](p.first, 10, 500)
+
+    cb: Handler = fn(x: u32) -> u32 = x ^ 0x5A
+    handled = apply_handler(clamped, cb)
+    addr = addr_of(reg)
+    if addr == null -> return 0
+    return handled + (p.second as u32)
+end

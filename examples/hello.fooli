@@ -1,0 +1,20 @@
+# hello.fooli — demonstrates show, interpolation, label/goto, and stop
+
+name = "Foolish"
+version = 1
+show "Hello, {name} v0.{version}!"
+
+# Countdown loop built with label and goto
+count: int = 3
+label countdown
+if count == 0 -> goto done
+show "T-minus {count}..."
+count = count - 1
+goto countdown
+
+label done
+show "Liftoff!"
+stop
+
+# This line is unreachable because of stop
+show "You should never see this."

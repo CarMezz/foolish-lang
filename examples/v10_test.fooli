@@ -1,0 +1,249 @@
+# Foolish v1.0 Unit Test Suite (run with: foolish test examples/v10_test.fooli)
+
+fn add_generic[T](a: T, b: T) -> T
+    static_assert sizeof(T) >= 4, "T must be at least 32 bits"
+    return a + b
+end
+
+raw struct SizedPair[A, B]
+    first: A
+    second: B
+    static_assert sizeof(A) >= 1, "A must have non-zero size"
+    static_assert sizeof(B) >= 1, "B must have non-zero size"
+    fn get_first() -> A = self.first
+end
+
+struct Box[T]
+    val: T
+    fn get() -> T = self.val
+end
+
+raw union Reg32
+    raw_u32: u32
+    bytes: [u8; 4]
+end
+
+global g_order: int = 0
+
+fn defer_zone_return_helper() -> Box[int]
+    g_order = 0
+    defer g_order = g_order * 10 + 4
+    res = zone
+        defer g_order = g_order * 10 + 2
+        tmp = Box[int](42)
+        g_order = g_order * 10 + 1
+        keep tmp
+    end
+    g_order = g_order * 10 + 3
+    return res
+end
+
+@test
+fn test_math_and_assert()
+    assert 2 + 2 == 4, "basic addition"
+    assert (1 << 10) == 1024
+    r: Reg32
+    r.raw_u32 = 0x11223344
+    assert r.bytes[0] == 0x44 or r.bytes[0] == 0x11
+end
+
+@test
+fn test_try_catch_and_throw()
+    caught = false
+    msg = ""
+    try
+        throw "boom v1.0"
+    catch err
+        caught = true
+        msg = err
+    end
+    assert caught
+    assert msg == "boom v1.0"
+
+    div_caught = false
+    try
+        z = 0
+        _ = 10 / z
+    catch _err
+        div_caught = true
+    end
+    assert div_caught
+end
+
+@test
+fn test_ftm_zones_and_defer()
+    m0 = mem_stats()
+    b = defer_zone_return_helper()
+    assert b.get() == 42
+    assert g_order == 1234
+
+    # Allocate 2000 transient objects inside a zone and keep only one value
+    kept = zone
+        s = ""
+        for i in 0..1999
+            s = "item-{i}"
+        end
+        keep s
+    end
+    assert kept == "item-1999"
+    kept = ""
+    b = null
+    _ = mem_collect_cycles()
+    m1 = mem_stats()
+    assert m1.zone_bytes == m0.zone_bytes
+    assert m1.live_objects <= m0.live_objects
+end
+
+@test
+fn test_generics_and_lambdas()
+    assert add_generic[u32](10, 32) == 42
+    assert add_generic(100, 23) == 123
+    p = SizedPair[int, u8](77, 9)
+    assert p.get_first() == 77
+    assert p.second == 9
+
+    nums = [5, 1, 4, 2, 3]
+    sort_by(nums, fn(a: int, b: int) -> int = a - b)
+    assert nums[0] == 1 and nums[4] == 5
+end
+
+@test
+fn test_json_roundtrip()
+    raw_json = """{{"lang":"Foolish","ver":1,"ok":true,"tags":["c99","ftm"]}}"""
+    doc = json_parse(raw_json)
+    assert json_kind(doc) == "object"
+    assert json_as_str(json_get(doc, "lang")) == "Foolish"
+    assert json_as_int(json_get(doc, "ver")) == 1
+    assert json_as_bool(json_get(doc, "ok"))
+    tags = json_get(doc, "tags")
+    assert json_len(tags) == 2
+    assert json_as_str(json_at(tags, 1)) == "ftm"
+    encoded = json_stringify(doc)
+    assert contains(encoded, "\"Foolish\"")
+
+    bad_caught = false
+    try
+        _ = json_parse("{{broken")
+    catch _e
+        bad_caught = true
+    end
+    assert bad_caught
+end
+
+@test
+fn test_utf16_and_bits()
+    path = u"\\foolish\\kernel.elf"
+    assert u16_len(path) == 19
+    ru = u"Привет"
+    assert u16_len(ru) == 6
+    em = u"A😀B"
+    assert u16_len(em) == 4
+    assert em[1] == 0xD83D and em[2] == 0xDE00
+
+    assert clz64(0) == 64
+    assert ctz64(0x1000) == 12
+    assert popcnt64(0b1101_0110) == 5
+    assert bswap32(0x12345678) == 0x78563412
+end
+
+# ---- v1.1.0 Regression Tests ----
+
+global g_defer_log: str = ""
+
+fn defer_multi_return_helper(mode: int) -> str
+    defer g_defer_log += "A"
+    defer g_defer_log += "B({mode})"
+    if mode == 1
+        return "one"
+    end
+    if mode == 2
+        defer g_defer_log += "C"
+        return "two"
+    end
+    if mode == 3
+        res = "three-{mode}"
+        return res
+    end
+    return "other"
+end
+
+@test
+fn test_defer_multiple_returns()
+    g_defer_log = ""
+    assert defer_multi_return_helper(1) == "one"
+    assert g_defer_log == "B(1)A"
+
+    g_defer_log = ""
+    assert defer_multi_return_helper(2) == "two"
+    assert g_defer_log == "CB(2)A"
+
+    g_defer_log = ""
+    assert defer_multi_return_helper(3) == "three-3"
+    assert g_defer_log == "B(3)A"
+
+    g_defer_log = ""
+    assert defer_multi_return_helper(9) == "other"
+    assert g_defer_log == "B(9)A"
+    g_defer_log = ""
+end
+
+struct CycleNode
+    name: str
+    nums: int[]
+    next: CycleNode
+    alt: CycleNode
+end
+
+struct CycleWatcher
+    tag: str
+    weak target: CycleNode
+end
+
+fn make_cycle_graph_batch() -> CycleWatcher
+    a = CycleNode("a-{1}", [1, 2, 3], null, null)
+    b = CycleNode("b-{2}", [4, 5, 6], null, null)
+    c = CycleNode("c-{3}", [7, 8, 9], null, null)
+    a.next = b
+    b.next = c
+    c.next = a
+    a.alt = c
+    b.alt = a
+    c.alt = b
+    s = CycleNode("self-{0}", [42], null, null)
+    s.next = s
+    return CycleWatcher("watch", a)
+end
+
+@test
+fn test_cycle_graph_collection()
+    mem_set_auto_collect(false)
+    defer mem_set_auto_collect(true)
+    _ = mem_collect_cycles()
+    base = mem_stats()
+
+    w = make_cycle_graph_batch()
+    assert w.target != null
+    assert w.target.name == "a-1"
+    mid = mem_stats()
+    assert mid.live_objects > base.live_objects + 4
+
+    freed = mem_collect_cycles()
+    assert freed >= 4
+    assert w.target == null
+    w = null
+
+    for k in 0..19
+        n1 = CycleNode("n1-{k}", [k, k + 1], null, null)
+        n2 = CycleNode("n2-{k}", [k + 2], null, null)
+        n1.next = n2
+        n2.next = n1
+        n1.alt = n1
+    end
+    freed_batch = mem_collect_cycles()
+    assert freed_batch >= 40
+
+    after = mem_stats()
+    assert after.live_objects == base.live_objects
+    assert after.live_bytes == base.live_bytes
+    assert after.zone_bytes == base.zone_bytes
+end

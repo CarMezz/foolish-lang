@@ -1,0 +1,14 @@
+import "utils.fooli"
+
+type FloatVec2 = Vec2[float]
+
+fn main()
+    v = FloatVec2(3.0, 4.0)
+    hyp = hypot(v.x, v.y)
+    c = clamp(hyp, 0.0, 4.5)
+    h = Holder[float](v.sum())
+    ac = len(args())
+    show "v08_project ok: hyp={hyp} clamped={c} sum={h.get()} args={ac}"
+end
+
+main()

@@ -1,0 +1,476 @@
+# selfhost/pe64.fooli — Pure Foolish PE32+ (AMD64, 0x020B) executable writer (v2.4.0)
+# Generates valid Windows win-x64 (.exe, Subsystem=3, KERNEL32.dll IAT) and UEFI uefi-x64
+# (BOOTX64.EFI, Subsystem=10, 0 DLL imports, valid .reloc) directly — 0% C, no clang/lld.
+
+import "lexer.fooli"
+import "x86_64.fooli"
+
+const PE_FILE_ALIGN = 0x200
+const PE_SECT_ALIGN = 0x1000
+const PE_HDR_SIZE   = 0x400
+
+const PE_MACHINE_AMD64      = 0x8664
+const PE_OPT_MAGIC_PE32PLUS = 0x020B
+const PE_SUBSYS_WINDOWS_CUI = 3
+const PE_SUBSYS_EFI_APP     = 10
+
+const PE_SCN_CNT_CODE   = 0x00000020
+const PE_SCN_CNT_IDATA  = 0x00000040
+const PE_SCN_CNT_UDATA  = 0x00000080
+const PE_SCN_MEM_DISC   = 0x02000000
+const PE_SCN_MEM_EXEC   = 0x20000000
+const PE_SCN_MEM_READ   = 0x40000000
+const PE_SCN_MEM_WRITE  = 0x80000000
+
+const PE_REL_BASED_DIR64 = 10
+
+struct PeSection
+    name: str
+    virt_size: int
+    virt_addr: int
+    raw_size: int
+    raw_ptr: int
+    chars: int
+    payload: u8[]
+end
+
+fn pe_append_bytes(dst: u8[], src: u8[])
+    n = len(src)
+    i = 0
+    while i < n
+        push(dst, src[i])
+        i += 1
+    end
+end
+
+fn pe_append_cstr(buf: u8[], s: str) -> int
+    off = len(buf)
+    n = len(s)
+    i = 0
+    while i < n
+        x64_b(buf, ord(substr(s, i, 1)))
+        i += 1
+    end
+    x64_b(buf, 0)
+    return off
+end
+
+fn pe_emit_name8(buf: u8[], s: str)
+    n = len(s)
+    i = 0
+    while i < 8
+        if i < n
+            x64_b(buf, ord(substr(s, i, 1)))
+        else
+            x64_b(buf, 0)
+        end
+        i += 1
+    end
+end
+
+fn pe_emit_section_hdr(buf: u8[], sec: PeSection)
+    pe_emit_name8(buf, sec.name)
+    x64_u32(buf, sec.virt_size)
+    x64_u32(buf, sec.virt_addr)
+    x64_u32(buf, sec.raw_size)
+    x64_u32(buf, sec.raw_ptr)
+    x64_u32(buf, 0)         # PointerToRelocations
+    x64_u32(buf, 0)         # PointerToLinenumbers
+    x64_u16(buf, 0)         # NumberOfRelocations
+    x64_u16(buf, 0)         # NumberOfLinenumbers
+    x64_u32(buf, sec.chars)
+end
+
+# Build .idata section for KERNEL32.dll with 7 core imports:
+# slot 0: GetStdHandle, slot 1: WriteFile, slot 2: ExitProcess,
+# slot 3: LoadLibraryA, slot 4: GetProcAddress, slot 5: VirtualAlloc, slot 6: VirtualFree.
+# Matches X64_PE_IAT_REL_OFF = 0x68 in x86_64.fooli.
+fn pe_build_idata(idata_rva: int) -> u8[]
+    buf: u8[] = []
+    # Reserve 0x00..0x27 (2 import descriptors), 0x28..0x67 (ILT, 8 slots), 0x68..0xA7 (IAT, 8 slots)
+    i = 0
+    while i < 0xA8
+        x64_b(buf, 0)
+        i += 1
+    end
+
+    # Hint/Name entries (2-byte zero Hint + ASCII + NUL, padded to 2-byte alignment)
+    hn0 = len(buf)
+    x64_u16(buf, 0)
+    _ = pe_append_cstr(buf, "GetStdHandle")
+    if (len(buf) % 2) != 0 -> x64_b(buf, 0)
+
+    hn1 = len(buf)
+    x64_u16(buf, 0)
+    _ = pe_append_cstr(buf, "WriteFile")
+    if (len(buf) % 2) != 0 -> x64_b(buf, 0)
+
+    hn2 = len(buf)
+    x64_u16(buf, 0)
+    _ = pe_append_cstr(buf, "ExitProcess")
+    if (len(buf) % 2) != 0 -> x64_b(buf, 0)
+
+    hn3 = len(buf)
+    x64_u16(buf, 0)
+    _ = pe_append_cstr(buf, "LoadLibraryA")
+    if (len(buf) % 2) != 0 -> x64_b(buf, 0)
+
+    hn4 = len(buf)
+    x64_u16(buf, 0)
+    _ = pe_append_cstr(buf, "GetProcAddress")
+    if (len(buf) % 2) != 0 -> x64_b(buf, 0)
+
+    hn5 = len(buf)
+    x64_u16(buf, 0)
+    _ = pe_append_cstr(buf, "VirtualAlloc")
+    if (len(buf) % 2) != 0 -> x64_b(buf, 0)
+
+    hn6 = len(buf)
+    x64_u16(buf, 0)
+    _ = pe_append_cstr(buf, "VirtualFree")
+    if (len(buf) % 2) != 0 -> x64_b(buf, 0)
+
+    dll_name_off = pe_append_cstr(buf, "KERNEL32.dll")
+
+    # IMAGE_IMPORT_DESCRIPTOR[0] at offset 0x00
+    x64_patch_i32(buf, 0x00, idata_rva + 0x28)         # OriginalFirstThunk (ILT)
+    x64_patch_i32(buf, 0x04, 0)                        # TimeDateStamp
+    x64_patch_i32(buf, 0x08, 0)                        # ForwarderChain
+    x64_patch_i32(buf, 0x0C, idata_rva + dll_name_off) # Name
+    x64_patch_i32(buf, 0x10, idata_rva + 0x68)         # FirstThunk (IAT)
+
+    # ILT at 0x28 and IAT at 0x68 (8 x u64 entries)
+    r0 = (idata_rva + hn0) as u64
+    r1 = (idata_rva + hn1) as u64
+    r2 = (idata_rva + hn2) as u64
+    r3 = (idata_rva + hn3) as u64
+    r4 = (idata_rva + hn4) as u64
+    r5 = (idata_rva + hn5) as u64
+    r6 = (idata_rva + hn6) as u64
+    x64_patch_u64(buf, 0x28, r0)
+    x64_patch_u64(buf, 0x30, r1)
+    x64_patch_u64(buf, 0x38, r2)
+    x64_patch_u64(buf, 0x40, r3)
+    x64_patch_u64(buf, 0x48, r4)
+    x64_patch_u64(buf, 0x50, r5)
+    x64_patch_u64(buf, 0x58, r6)
+    x64_patch_u64(buf, 0x60, 0)
+
+    x64_patch_u64(buf, 0x68, r0)
+    x64_patch_u64(buf, 0x70, r1)
+    x64_patch_u64(buf, 0x78, r2)
+    x64_patch_u64(buf, 0x80, r3)
+    x64_patch_u64(buf, 0x88, r4)
+    x64_patch_u64(buf, 0x90, r5)
+    x64_patch_u64(buf, 0x98, r6)
+    x64_patch_u64(buf, 0xA0, 0)
+
+    return buf
+end
+
+# Build .reloc section (IMAGE_BASE_RELOCATION blocks with DIR64 entries).
+# Even when all code is RIP-relative and reloc_rvas is empty, emit a valid 12-byte
+# zero-entry block so UEFI loaders and PE inspectors validate cleanly.
+fn pe_build_reloc(reloc_rvas: u32[]) -> u8[]
+    buf: u8[] = []
+    if len(reloc_rvas) == 0
+        x64_u32(buf, 0x1000) # PageRVA = .text
+        x64_u32(buf, 12)     # SizeOfBlock = 8 header + 4 pad entries
+        x64_u16(buf, 0)      # IMAGE_REL_BASED_ABSOLUTE
+        x64_u16(buf, 0)
+        return buf
+    end
+
+    # Collect sorted unique RVAs via simple insertion sort on a local copy
+    sorted: int[] = []
+    i = 0
+    while i < len(reloc_rvas)
+        push(sorted, reloc_rvas[i] as int)
+        i += 1
+    end
+    i = 1
+    while i < len(sorted)
+        key = sorted[i]
+        j = i - 1
+        while j >= 0 and sorted[j] > key
+            sorted[j + 1] = sorted[j]
+            j -= 1
+        end
+        sorted[j + 1] = key
+        i += 1
+    end
+
+    i = 0
+    while i < len(sorted)
+        page_rva = sorted[i] & 0xFFFFF000
+        entries: int[] = []
+        while i < len(sorted) and (sorted[i] & 0xFFFFF000) == page_rva
+            off_in_page = sorted[i] & 0xFFF
+            push(entries, (PE_REL_BASED_DIR64 << 12) | off_in_page)
+            i += 1
+        end
+        if (len(entries) % 2) != 0
+            push(entries, 0) # IMAGE_REL_BASED_ABSOLUTE padding for 4-byte alignment
+        end
+        blk_sz = 8 + len(entries) * 2
+        x64_u32(buf, page_rva)
+        x64_u32(buf, blk_sz)
+        ei = 0
+        while ei < len(entries)
+            x64_u16(buf, entries[ei])
+            ei += 1
+        end
+    end
+    return buf
+end
+
+fn pe64_build(code: X64CodeResult) -> u8[]
+    is_win64 = (code.fmt == X64_FMT_PE_WIN64)
+    subsys = PE_SUBSYS_EFI_APP
+    if is_win64 -> subsys = PE_SUBSYS_WINDOWS_CUI
+
+    secs: PeSection[] = []
+    raw_cur = PE_HDR_SIZE
+
+    # 1. .text
+    text_rva = (code.text_vaddr - code.base_vaddr) as int
+    text_vsize = len(code.text)
+    if text_vsize == 0 -> text_vsize = 1
+    text_raw_sz = ir_align_up(text_vsize, PE_FILE_ALIGN)
+    text_chars = PE_SCN_CNT_CODE | PE_SCN_MEM_EXEC | PE_SCN_MEM_READ
+    push(secs, PeSection(".text", text_vsize, text_rva, text_raw_sz, raw_cur, text_chars, code.text))
+    raw_cur += text_raw_sz
+    last_rva_end = ir_align_up(text_rva + text_vsize, PE_SECT_ALIGN)
+
+    # 2. .rdata (optional)
+    init_data_sz = 0
+    if len(code.rodata) > 0
+        ro_rva = (code.rodata_vaddr - code.base_vaddr) as int
+        ro_vsize = len(code.rodata)
+        ro_raw_sz = ir_align_up(ro_vsize, PE_FILE_ALIGN)
+        ro_chars = PE_SCN_CNT_IDATA | PE_SCN_MEM_READ
+        push(secs, PeSection(".rdata", ro_vsize, ro_rva, ro_raw_sz, raw_cur, ro_chars, code.rodata))
+        raw_cur += ro_raw_sz
+        init_data_sz += ro_raw_sz
+        last_rva_end = ir_align_up(ro_rva + ro_vsize, PE_SECT_ALIGN)
+    end
+
+    # 3. .data / .bss (optional)
+    uninit_data_sz = 0
+    if len(code.data) > 0
+        da_rva = (code.data_vaddr - code.base_vaddr) as int
+        da_vsize = len(code.data)
+        if code.bss_size > 0
+            bss_rel = ir_align_up(len(code.data), 8)
+            da_vsize = bss_rel + code.bss_size
+        end
+        da_raw_sz = ir_align_up(len(code.data), PE_FILE_ALIGN)
+        da_chars = PE_SCN_CNT_IDATA | PE_SCN_MEM_READ | PE_SCN_MEM_WRITE
+        push(secs, PeSection(".data", da_vsize, da_rva, da_raw_sz, raw_cur, da_chars, code.data))
+        raw_cur += da_raw_sz
+        init_data_sz += da_raw_sz
+        last_rva_end = ir_align_up(da_rva + da_vsize, PE_SECT_ALIGN)
+    else if code.bss_size > 0
+        empty_bss: u8[] = []
+        bss_rva = (code.bss_vaddr - code.base_vaddr) as int
+        bss_chars = PE_SCN_CNT_UDATA | PE_SCN_MEM_READ | PE_SCN_MEM_WRITE
+        push(secs, PeSection(".bss", code.bss_size, bss_rva, 0, 0, bss_chars, empty_bss))
+        uninit_data_sz = code.bss_size
+        last_rva_end = ir_align_up(bss_rva + code.bss_size, PE_SECT_ALIGN)
+    end
+
+    # 4. .idata (only for win-x64)
+    idata_rva = 0
+    idata_sz = 0
+    iat_rva = 0
+    iat_sz = 0
+    if is_win64
+        idata_rva = code.idata_rva as int
+        idata_buf = pe_build_idata(idata_rva)
+        idata_sz = len(idata_buf)
+        idata_raw_sz = ir_align_up(idata_sz, PE_FILE_ALIGN)
+        idata_chars = PE_SCN_CNT_IDATA | PE_SCN_MEM_READ | PE_SCN_MEM_WRITE
+        push(secs, PeSection(".idata", idata_sz, idata_rva, idata_raw_sz, raw_cur, idata_chars, idata_buf))
+        raw_cur += idata_raw_sz
+        init_data_sz += idata_raw_sz
+        iat_rva = idata_rva + X64_PE_IAT_REL_OFF
+        iat_sz = 64
+        last_rva_end = ir_align_up(idata_rva + idata_sz, PE_SECT_ALIGN)
+    end
+
+    # 5. .reloc
+    reloc_rva = last_rva_end
+    reloc_buf = pe_build_reloc(code.reloc_rvas)
+    reloc_sz = len(reloc_buf)
+    reloc_raw_sz = ir_align_up(reloc_sz, PE_FILE_ALIGN)
+    reloc_chars = PE_SCN_CNT_IDATA | PE_SCN_MEM_DISC | PE_SCN_MEM_READ
+    push(secs, PeSection(".reloc", reloc_sz, reloc_rva, reloc_raw_sz, raw_cur, reloc_chars, reloc_buf))
+    raw_cur += reloc_raw_sz
+    init_data_sz += reloc_raw_sz
+    size_of_image = ir_align_up(reloc_rva + reloc_sz, PE_SECT_ALIGN)
+
+    entry_rva = (code.entry_vaddr - code.base_vaddr) as int
+
+    out: u8[] = []
+
+    # ---- DOS Header (64 bytes, 0x00..0x3F) ----
+    x64_b(out, 0x4D)    # 'M'
+    x64_b(out, 0x5A)    # 'Z'
+    x64_u16(out, 0x90)  # e_cblp = bytes on last page (144 = DOS header + stub)
+    x64_u16(out, 0x01)  # e_cp = pages in file
+    x64_u16(out, 0x00)  # e_crlc = relocations
+    x64_u16(out, 0x04)  # e_cparhdr = header size in paragraphs (0x40)
+    x64_u16(out, 0x00)  # e_minalloc
+    x64_u16(out, 0xFFFF) # e_maxalloc
+    x64_u16(out, 0x00)  # e_ss
+    x64_u16(out, 0x00B8) # e_sp
+    x64_u16(out, 0x00)  # e_csum
+    x64_u16(out, 0x00)  # e_ip
+    x64_u16(out, 0x00)  # e_cs
+    x64_u16(out, 0x40)  # e_lfarlc = relocation table offset
+    x64_u16(out, 0x00)  # e_ovno
+    zi = 0x1C
+    while zi < 0x3C
+        x64_b(out, 0)
+        zi += 1
+    end
+    x64_u32(out, 0x90)  # e_lfanew = 0x90
+
+    # ---- DOS Stub (0x40..0x8F): prints message via int 21h and exits with rc=1 ----
+    x64_b(out, 0x0E)          # push cs
+    x64_b(out, 0x1F)          # pop ds
+    x64_b(out, 0xBA)          # mov dx, 0x000E
+    x64_b(out, 0x0E)
+    x64_b(out, 0x00)
+    x64_b(out, 0xB4)          # mov ah, 0x09 (print $-terminated string)
+    x64_b(out, 0x09)
+    x64_b(out, 0xCD)          # int 0x21
+    x64_b(out, 0x21)
+    x64_b(out, 0xB8)          # mov ax, 0x4C01 (exit rc=1)
+    x64_b(out, 0x01)
+    x64_b(out, 0x4C)
+    x64_b(out, 0xCD)          # int 0x21
+    x64_b(out, 0x21)
+    stub_msg = "Foolish v2.4.0 PE32+\r\nmade by CarMezz (and gemini)\r\n$"
+    smi = 0
+    while smi < len(stub_msg)
+        x64_b(out, ord(substr(stub_msg, smi, 1)))
+        smi += 1
+    end
+    while len(out) < 0x90
+        x64_b(out, 0)
+    end
+
+    # ---- PE Signature (4 bytes, 0x90..0x93) ----
+    x64_b(out, 0x50) # 'P'
+    x64_b(out, 0x45) # 'E'
+    x64_b(out, 0)
+    x64_b(out, 0)
+
+    # ---- COFF File Header (20 bytes, 0x94..0xA7) ----
+    x64_u16(out, PE_MACHINE_AMD64) # Machine = AMD64
+    x64_u16(out, len(secs))        # NumberOfSections
+    x64_u32(out, 0)                # TimeDateStamp (deterministic)
+    x64_u32(out, 0)                # PointerToSymbolTable
+    x64_u32(out, 0)                # NumberOfSymbols
+    x64_u16(out, 240)              # SizeOfOptionalHeader (PE32+)
+    x64_u16(out, 0x0222)           # Characteristics: EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DEBUG_STRIPPED
+
+    # ---- Optional Header PE32+ (240 bytes, 0xA8..0x197) ----
+    x64_u16(out, PE_OPT_MAGIC_PE32PLUS) # Magic = 0x020B
+    x64_b(out, 14)                      # MajorLinkerVersion
+    x64_b(out, 0)                       # MinorLinkerVersion
+    x64_u32(out, text_raw_sz)           # SizeOfCode
+    x64_u32(out, init_data_sz)          # SizeOfInitializedData
+    x64_u32(out, uninit_data_sz)        # SizeOfUninitializedData
+    x64_u32(out, entry_rva)             # AddressOfEntryPoint
+    x64_u32(out, text_rva)              # BaseOfCode
+    x64_u64(out, code.base_vaddr)       # ImageBase
+    x64_u32(out, PE_SECT_ALIGN)         # SectionAlignment = 0x1000
+    x64_u32(out, PE_FILE_ALIGN)         # FileAlignment = 0x200
+    x64_u16(out, 6)                     # MajorOperatingSystemVersion
+    x64_u16(out, 0)                     # MinorOperatingSystemVersion
+    x64_u16(out, 0)                     # MajorImageVersion
+    x64_u16(out, 0)                     # MinorImageVersion
+    if is_win64
+        x64_u16(out, 6)                 # MajorSubsystemVersion (Windows 6.0+)
+        x64_u16(out, 0)
+    else
+        x64_u16(out, 0)                 # UEFI
+        x64_u16(out, 0)
+    end
+    x64_u32(out, 0)                     # Win32VersionValue
+    x64_u32(out, size_of_image)         # SizeOfImage
+    x64_u32(out, PE_HDR_SIZE)           # SizeOfHeaders = 0x400
+    x64_u32(out, 0)                     # CheckSum
+    x64_u16(out, subsys)                # Subsystem (3=CUI, 10=EFI_APP)
+    x64_u16(out, 0)                     # DllCharacteristics
+    x64_u64(out, 0x1000000)             # SizeOfStackReserve (16 MiB)
+    x64_u64(out, 0x10000)               # SizeOfStackCommit (64 KiB)
+    x64_u64(out, 0x100000)              # SizeOfHeapReserve (1 MiB)
+    x64_u64(out, 0x1000)                # SizeOfHeapCommit
+    x64_u32(out, 0)                     # LoaderFlags
+    x64_u32(out, 16)                    # NumberOfRvaAndSizes
+
+    # 16 Data Directories (16 x 8 = 128 bytes)
+    d = 0
+    while d < 16
+        if d == 1 and is_win64
+            # Import Table
+            x64_u32(out, idata_rva)
+            x64_u32(out, idata_sz)
+        else if d == 5
+            # Base Relocation Table
+            x64_u32(out, reloc_rva)
+            x64_u32(out, reloc_sz)
+        else if d == 12 and is_win64
+            # Import Address Table (IAT)
+            x64_u32(out, iat_rva)
+            x64_u32(out, iat_sz)
+        else
+            x64_u32(out, 0)
+            x64_u32(out, 0)
+        end
+        d += 1
+    end
+
+    # ---- Section Headers (40 bytes each) ----
+    si = 0
+    while si < len(secs)
+        pe_emit_section_hdr(out, secs[si])
+        si += 1
+    end
+
+    # Pad headers to PE_HDR_SIZE (0x400)
+    while len(out) < PE_HDR_SIZE
+        x64_b(out, 0)
+    end
+
+    # ---- Section Payloads ----
+    si = 0
+    while si < len(secs)
+        sec = secs[si]
+        if sec.raw_size > 0
+            while len(out) < sec.raw_ptr
+                x64_b(out, 0)
+            end
+            pe_append_bytes(out, sec.payload)
+            target_end = sec.raw_ptr + sec.raw_size
+            while len(out) < target_end
+                x64_b(out, 0)
+            end
+        end
+        si += 1
+    end
+
+    return out
+end
+
+fn pe64_write_exe(path: str, code: X64CodeResult, diag: DiagState) -> bool
+    bytes = pe64_build(code)
+    if not write_bytes(path, bytes)
+        diag_error(diag, "", 0, 0, "Failed to write PE32+ binary '{path}'")
+        return false
+    end
+    return true
+end

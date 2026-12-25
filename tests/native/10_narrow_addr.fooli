@@ -1,0 +1,78 @@
+# tests/native/10_narrow_addr.fooli — v2.0c audit fixes:
+# narrow integer literal promotion, char literals ('A' -> u8), typed addr_of + volatile_load/store
+# on [u8; 8] and signed i16/i32, indirect call through array element tab[k](x), and INT64_MIN % -1.
+
+fn fn_inc(x: int) -> int = x + 1
+fn fn_dbl(x: int) -> int = x * 2
+fn fn_sq(x: int) -> int = x * x
+
+# 1. Narrow unsigned literal promotion & wraparound
+q: u8 = 255
+show q + 1 == 0
+show (q + 1) as int
+show q == 255
+show q < 256
+
+u16v: u16 = 65535
+show u16v + 1 == 0
+show (u16v + 1) as int
+
+u32v: u32 = 0xFFFFFFFF
+show u32v + 1 == 0
+show (u32v + 1) as int
+
+# 2. Signed narrow types & wraparound / sign extension
+s8v: i8 = -10
+show s8v < 0
+show s8v + 5
+
+s16v: i16 = -1234
+ps16 = addr_of(s16v)
+volatile_store(ps16, -2345)
+compiler_barrier()
+show volatile_load(ps16) as int
+show *ps16 as int
+
+s32v: i32 = -100000
+ps32 = addr_of(s32v)
+volatile_store(ps32, -54321)
+compiler_barrier()
+show volatile_load(ps32) as int
+show *ps32 as int
+
+# 3. Char literals ('A' has type u8)
+ch: u8 = 'A'
+show ch as int
+show ch == 'A'
+show ch + 1 == 'B'
+show 'Z' - 'A'
+
+# 4. Exact-width addr_of / volatile_load / volatile_store / *p on [u8; 8]
+buf: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+p3 = addr_of(buf[3])
+volatile_store(p3, 99)
+compiler_barrier()
+show volatile_load(p3) as int
+show buf[2] as int
+show buf[3] as int
+show buf[4] as int
+show buf[7] as int
+*p3 = 42
+show buf[3] as int
+show buf[4] as int
+
+# 5. Indirect call through array element tab[k](x)
+tab: [fn(int) -> int; 3] = [fn_inc, fn_dbl, fn_sq]
+k: int = 0
+show tab[k](10)
+k = 1
+show tab[k](10)
+k = 2
+show tab[k](10)
+
+# 6. INT64_MIN % -1 must return 0 (no panic)
+imin: int = -9223372036854775807 - 1
+neg1: int = -1
+show imin % neg1
+show (-7) % 3
+show 7 % (-3)

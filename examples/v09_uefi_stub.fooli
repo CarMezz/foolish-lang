@@ -1,0 +1,107 @@
+# Foolish v0.9 UEFI bootloader stub (--freestanding, 0 libc symbols)
+# Target: foolish build --target uefi-x64 examples/v09_uefi_stub.fooli -c
+# Emit C: foolish build --emit-c --target uefi-x64 examples/v09_uefi_stub.fooli -o v09_uefi_stub.c
+
+const EFI_SUCCESS: u64 = 0
+const ELF_MAGIC_LE: u32 = 0x464C457F
+const PAGE_SIZE: u64 = 4096
+
+type EfiHandle = ptr
+type EfiStatus = u64
+type ConOutputStringFn = @abi("ms") fn(ptr, *u16) -> EfiStatus
+type ExitBootServicesFn = @abi("ms") fn(EfiHandle, u64) -> EfiStatus
+
+packed raw struct EfiTableHeader
+    signature: u64
+    revision: u32
+    header_size: u32
+    crc32: u32
+    reserved: u32
+end
+
+static_assert sizeof(EfiTableHeader) == 24, "EfiTableHeader must be 24 bytes"
+
+packed raw struct Elf64Header
+    e_ident: [u8; 16]
+    e_type: u16
+    e_machine: u16
+    e_version: u32
+    e_entry: u64
+    e_phoff: u64
+    e_shoff: u64
+    e_flags: u32
+    e_ehsize: u16
+    e_phentsize: u16
+    e_phnum: u16
+    e_shentsize: u16
+    e_shnum: u16
+    e_shstrndx: u16
+end
+
+static_assert sizeof(Elf64Header) == 64, "Elf64Header must be 64 bytes"
+
+@align(16)
+raw struct GopFramebuffer
+    base: u64
+    width: u32
+    height: u32
+    stride: u32
+    reserved: u32
+end
+
+static_assert sizeof(GopFramebuffer) == 32, "GopFramebuffer must be 32 bytes (aligned to 16)"
+
+@align(16)
+@section(".bss.uefi")
+@used
+global g_fb: GopFramebuffer
+
+@align(4096)
+global g_boot_page: [u8; 4096]
+
+fn uefi_fill_rect(fb: *GopFramebuffer, x: u32, y: u32, color: u32)
+    if fb == null or fb.base == 0 -> return
+    if x >= fb.width or y >= fb.height -> return
+    pix_addr = fb.base + (((y * fb.stride) + x) as u64) * 4
+    px: *u32 = pix_addr as *u32
+    volatile_store(px, color)
+    compiler_barrier()
+end
+
+fn validate_elf64_magic(hdr: *Elf64Header) -> bool
+    if hdr == null -> return false
+    raw_ptr: *u32 = (addr_of(hdr.e_ident) as ptr) as *u32
+    magic = volatile_load(raw_ptr)
+    return magic == ELF_MAGIC_LE and bswap32(magic) == 0x7F454C46
+end
+
+@abi("ms")
+@export("efi_main")
+@used
+fn efi_main(image_handle: EfiHandle, system_table: ptr) -> EfiStatus
+    _ = image_handle
+    _ = system_table
+    kernel_path: *u16 = u"\\foolish\\kernel.elf"
+    path_len = u16_len(kernel_path)
+    if path_len == 0 -> return 1
+
+    # Write a diagnostic pixel if framebuffer was configured
+    g_fb.width = 1280
+    g_fb.height = 720
+    g_fb.stride = 1280
+    uefi_fill_rect(addr_of(g_fb), 0, 0, 0x00FF8800)
+
+    # Touch boot page and verify alignment bit primitive
+    g_boot_page[0] = 0x42
+    page_addr: u64 = addr_of(g_boot_page) as u64
+    if ctz64(page_addr | PAGE_SIZE) < 12 -> return 2
+    compiler_barrier()
+
+    # Keep type aliases referenced cleanly
+    var_out: ConOutputStringFn = null
+    var_exit: ExitBootServicesFn = null
+    if var_out != null and var_exit != null
+        return var_out(null, kernel_path)
+    end
+    return EFI_SUCCESS
+end

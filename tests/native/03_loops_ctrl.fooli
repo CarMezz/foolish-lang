@@ -1,0 +1,41 @@
+# tests/native/03_loops_ctrl.fooli — while, repeat, for, step, break, continue, if/else if/else
+
+total: int = 0
+i: int = 0
+while i < 10
+    i += 1
+    if i == 3 -> continue
+    if i == 8 -> break
+    total += i
+end
+show total
+
+acc: int = 0
+repeat 4
+    acc += 5
+end
+show acc
+
+s1: int = 0
+for k in 1..10 step 2
+    if k == 5 -> continue
+    s1 += k
+end
+show s1
+
+s2: int = 0
+for j in 10..2 step -3
+    s2 += j
+end
+show s2
+
+flag: int = 2
+if flag == 0
+    show "zero"
+else if flag == 1
+    show "one"
+else if flag == 2
+    show "two"
+else
+    show "many"
+end

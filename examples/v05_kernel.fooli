@@ -1,0 +1,80 @@
+# Foolish v0.5 freestanding kernel module: minimal VGA text buffer driver
+
+const VGA_ATTR_DEFAULT: u8 = 0x0F
+const VGA_WIDTH: int = 80
+const VGA_HEIGHT: int = 25
+
+packed raw struct VgaCell
+    ch: u8
+    attr: u8
+end
+
+global vga_base: ptr
+global vga_cursor: u32 = 0
+global vga_banner: [u8; 32]
+global vga_locked: bool = false
+
+fn vga_unlock()
+    vga_locked = false
+end
+
+fn vga_pack(ch: u8, attr: u8) -> u16
+    cell = VgaCell(ch, attr)
+    return (cell.ch as u16) | ((cell.attr as u16) << 8)
+end
+
+fn vga_init(fb: ptr)
+    vga_base = fb
+    vga_cursor = 0
+    vga_locked = true
+    defer vga_unlock()
+    defer asm "nop"
+
+    vga_banner[0] = 'F'
+    vga_banner[1] = 'O'
+    vga_banner[2] = 'O'
+    vga_banner[3] = 'L'
+    vga_banner[4] = 'I'
+    vga_banner[5] = 'S'
+    vga_banner[6] = 'H'
+    vga_banner[7] = '\0'
+end
+
+fn vga_put_at(col: u32, row: u32, ch: u8, attr: u8)
+    if vga_base == null -> return
+    idx = (row * (VGA_WIDTH as u32) + col) as int
+    offset = idx * sizeof(VgaCell)
+    poke16(ptr_add(vga_base, offset), vga_pack(ch, attr))
+end
+
+fn vga_read_cell(col: u32, row: u32) -> u16
+    if vga_base == null -> return 0
+    idx = (row * (VGA_WIDTH as u32) + col) as int
+    return peek16(ptr_add(vga_base, idx * sizeof(VgaCell)))
+end
+
+fn vga_write_banner(attr: u8) -> u32
+    vga_locked = true
+    defer vga_unlock()
+
+    step_ok: u32 = 0
+    for i in 0..30 step 2
+        ch = vga_banner[i]
+        if ch == '\0' -> break
+        vga_put_at(vga_cursor, 0, ch, attr)
+        vga_cursor += 1
+        step_ok += 1
+    end
+    return step_ok
+end
+
+fn vga_banner_ptr() -> ptr
+    return addr_of(vga_banner)
+end
+
+fn vga_clear_even(fb: ptr)
+    vga_init(fb)
+    for i in 0..(VGA_WIDTH * VGA_HEIGHT - 1) step 2
+        poke16(ptr_add(vga_base, i * sizeof(VgaCell)), vga_pack(' ', VGA_ATTR_DEFAULT))
+    end
+end

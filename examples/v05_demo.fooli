@@ -1,0 +1,198 @@
+# Foolish v0.5 comprehensive demo
+
+const MAGIC: u16 = 0xBEEF
+
+global counter: u32 = 0
+global flag: bool
+global table: [u64; 16]
+
+raw struct Rect
+    w: i32
+    h: i32
+    tag: [u8; 4]
+
+    fn area() -> i32 = self.w * self.h
+
+    fn scale(factor: i32)
+        self.w *= factor
+        self.h *= factor
+        self.tag[0] = 'S'
+    end
+end
+
+packed raw struct VgaCell
+    ch: u8
+    attr: u8
+end
+
+packed raw struct PaddedTest
+    a: u8
+    b: u32
+end
+
+fn bump_global(delta: u32)
+    counter += delta
+    flag = true
+end
+
+fn mutate_copy(r: Rect)
+    r.w = 999
+end
+
+fn defer_return_test() -> int
+    defer bump_global(10)
+    defer show "defer-ret: inner"
+    show "defer-ret: body"
+    return 42
+end
+
+fn defer_loop_test()
+    for i in 0..4
+        defer show "defer-loop: i={i}"
+        if i == 1 -> continue
+        if i == 3 -> break
+        show "loop-body: i={i}"
+    end
+end
+
+fn failing_helper(log: str[])
+    push(log, "enter")
+    defer push(log, "unwind-helper-1")
+    defer push(log, "unwind-helper-2")
+    throw "boom-from-helper"
+end
+
+fn defer_throw_test()
+    log: str[] = []
+    try
+        defer push(log, "unwind-try")
+        failing_helper(log)
+    catch err
+        show "caught: {err}"
+    end
+    show "unwind_log: {join(log, ",")}"
+end
+
+fn side_effect(idx_log: int[]) -> int
+    push(idx_log, 1)
+    return 1
+end
+
+# 1. Globals
+show "g0: counter={counter} flag={flag} table_len={len(table)}"
+bump_global(5)
+table[0] = 0x1234
+table[15] = 0xCAFE
+show "g1: counter={counter} flag={flag} t0={to_hex(table[0])} t15={to_hex(table[15])}"
+
+# 2. raw struct & packed raw struct
+r0: Rect
+show "r0: {r0.w}x{r0.h}"
+r = Rect(3, 4, ['R', 'E', 'C', 'T'])
+mutate_copy(r)
+show "r after copy: {r.w}x{r.h} area={r.area()} tag0={r.tag[0]}"
+r.scale(2)
+show "r after scale: {r.w}x{r.h} area={r.area()} tag0={r.tag[0]}"
+cell = VgaCell('A', 0x0F)
+show "cell: ch={cell.ch} attr={to_hex(cell.attr)} sz_vga={sizeof(VgaCell)} sz_padded={sizeof(PaddedTest)}"
+show "sz: u8={sizeof(u8)} i16={sizeof(i16)} int={sizeof(int)} rect={sizeof(Rect)}"
+
+# 3. Fixed arrays, addr_of, peek16/poke16, asm
+buf: [u8; 64]
+buf[0] = 'H'
+buf[1] = 'i'
+buf[63] = 0x7F
+p_buf = addr_of(buf)
+p_elem0 = addr_of(buf[0])
+p_counter = addr_of(counter)
+p_r_h = addr_of(r.h)
+show "buf: len={len(buf)} b0={buf[0]} b63={buf[63]} addr_eq={p_buf == p_elem0} p_nz={p_counter != null and p_r_h != null}"
+
+mem = mem_alloc(16)
+defer mem_free(mem)
+poke16(mem, MAGIC)
+show "peek16={to_hex(peek16(mem))} eq={peek16(mem) == MAGIC}"
+try
+    v = peek16(null)
+    show v
+catch err
+    show "caught peek16 null: {contains(err, "null")}"
+end
+asm "nop"
+
+# 4. defer (normal block LIFO, return, break/continue, throw)
+if true
+    defer show "defer-blk: 1"
+    defer show "defer-blk: 2"
+    show "defer-blk: body"
+end
+rc = defer_return_test()
+show "defer-ret rc={rc} counter={counter}"
+defer_loop_test()
+defer_throw_test()
+
+# 5. i8, i16, widening & char literals
+a8: i8 = -40
+a16: i16 = a8
+a32: i32 = a16
+aint: int = a32
+afl: float = a16
+show "widen: {a8} -> {a16} -> {a32} -> {aint} -> {afl}"
+c_a = 'A'
+c_nl = '\n'
+c_nul = '\0'
+c_bs = '\\'
+show "chars: A={c_a} nl={c_nl} nul={c_nul} bs={c_bs}"
+
+# 6. Compound assignments
+x = 10
+x += 5
+x -= 3
+x *= 4
+x /= 3
+x %= 10
+x |= 0b1010
+x &= 0b1110
+x ^= 0b0100
+x <<= 2
+x >>= 1
+show "compound x={x}"
+
+u: u8 = 1
+u <<= 3
+u += 2
+show "compound u8={u}"
+
+arr = [10, 20, 30]
+hits: int[] = []
+arr[side_effect(hits)] += 5
+show "compound arr={arr[1]} hits={len(hits)}"
+
+# 7. Stepped for loops
+up: int[] = []
+for i in 0..10 step 2
+    push(up, i)
+end
+dn: int[] = []
+for i in 10..0 step -2
+    push(dn, i)
+end
+empty: int[] = []
+for i in 0..5 step -1
+    push(empty, i)
+end
+show "step_up={len(up)}:{up[0]},{up[5]} step_dn={len(dn)}:{dn[0]},{dn[5]} empty={len(empty)}"
+try
+    for i in 0..3 step 0
+        show i
+    end
+catch err
+    show "caught step0: {contains(err, "zero")}"
+end
+
+# 8. to_hex and to_bin
+neg8: i8 = -1
+big32: u32 = 0xDEADBEEF
+show "hex: u8={to_hex(0x0F as u8)} i8={to_hex(neg8)} u32={to_hex(big32)}"
+show "bin: u8={to_bin(0b1010 as u8)} i8={to_bin(neg8)} int={to_bin(42)}"
+show "v05_demo complete!"

@@ -1,0 +1,210 @@
+# Foolish OS Hello — Bare-Metal x86_64 Kernel (--freestanding, 0 libc symbols)
+# Build: foolish build --target elf-x64 --cc clang --linker-script kernel.ld kernel.fooli -o kernel.elf
+
+import "boot_info.fooli"
+
+# 8x8 bitmap glyphs packed into u64 (row 0 in high byte, bit 7 = leftmost pixel)
+const GLYPH_SPACE: u64 = 0x0000000000000000
+const GLYPH_F: u64 = 0x7E40407C40404000
+const GLYPH_O: u64 = 0x3C42424242423C00
+const GLYPH_L: u64 = 0x4040404040407E00
+const GLYPH_I: u64 = 0x3C18181818183C00
+const GLYPH_S: u64 = 0x3C42403C02423C00
+const GLYPH_H: u64 = 0x4242427E42424200
+
+const COL_DARK: u32 = 0x000F172A
+const COL_ALT: u32 = 0x001E293B
+const COL_ACCENT: u32 = 0x0038BDF8
+const COL_TEXT: u32 = 0x00F8FAFC
+const COL_SHADOW: u32 = 0x00020617
+const COL_LOGO_CORAL: u32 = 0x00CF6666
+const COL_LOGO_TEAL: u32 = 0x0066CBCF
+
+@align(16)
+@section(".bss")
+@used
+global g_kernel_stack: [u8; 16384]
+
+@noreturn
+@used
+fn halt_forever()
+    while true
+        asm("hlt")
+    end
+end
+
+fn put_pixel(fb: *Framebuffer, x: u32, y: u32, color: u32)
+    if x >= fb.width or y >= fb.height -> return
+    addr: u64 = fb.base + (((y as u64) * (fb.stride as u64)) + (x as u64)) * 4
+    px: *u32 = addr as *u32
+    volatile_store(px, color)
+end
+
+fn fill_rect(fb: *Framebuffer, x0: u32, y0: u32, w: u32, h: u32, color: u32)
+    y: u32 = y0
+    y_end: u32 = y0 + h
+    if y_end > fb.height -> y_end = fb.height
+    x_end: u32 = x0 + w
+    if x_end > fb.width -> x_end = fb.width
+    while y < y_end
+        x: u32 = x0
+        while x < x_end
+            put_pixel(fb, x, y, color)
+            x += 1
+        end
+        y += 1
+    end
+end
+
+fn draw_checkerboard(fb: *Framebuffer, tile: u32)
+    y: u32 = 0
+    while y < fb.height
+        ty: u32 = y / tile
+        x: u32 = 0
+        while x < fb.width
+            tx: u32 = x / tile
+            col: u32 = COL_DARK
+            if ((tx + ty) & 1) == 1 -> col = COL_ALT
+            put_pixel(fb, x, y, col)
+            x += 1
+        end
+        y += 1
+    end
+end
+
+fn draw_glyph_8x8(fb: *Framebuffer, glyph: u64, x0: u32, y0: u32, scale: u32, color: u32)
+    row: u32 = 0
+    while row < 8
+        shift: u32 = (7 - row) * 8
+        bits: u8 = ((glyph >> shift) & 0xFF) as u8
+        col_i: u32 = 0
+        while col_i < 8
+            mask: u8 = (0x80 >> col_i) as u8
+            if (bits & mask) != 0
+                fill_rect(fb, x0 + col_i * scale, y0 + row * scale, scale, scale, color)
+            end
+            col_i += 1
+        end
+        row += 1
+    end
+end
+
+fn logo_pip(px: int, py: int, xs: *int, ys: *int, n: int) -> bool
+    inside: bool = false
+    j: int = n - 1
+    i: int = 0
+    while i < n
+        xi: int = xs[i]
+        yi: int = ys[i]
+        xj: int = xs[j]
+        yj: int = ys[j]
+        if (yi > py) != (yj > py)
+            dy: int = yj - yi
+            lhs: int = (px - xi) * dy
+            rhs: int = (xj - xi) * (py - yi)
+            if dy > 0
+                if lhs < rhs -> inside = not inside
+            else
+                if lhs > rhs -> inside = not inside
+            end
+        end
+        j = i
+        i += 1
+    end
+    return inside
+end
+
+fn draw_logo(fb: *Framebuffer, x0: u32, y0: u32, size: u32)
+    # Exact scaled (x100) polygon coordinates from assets/logo.svg
+    pent_x: [int; 5] = [80087, 196921, 196921, 80087, 7879]
+    pent_y: [int; 5] = [3015, 40976, 163824, 201785, 102400]
+
+    head_x: [int; 14] = [46779, 53752, 45047, 59695, 80143, 69724, 72563, 103137, 113001, 136714, 121026, 76365, 53700, 7879]
+    head_y: [int; 14] = [48859, 50528, 86842, 44309, 73176, 54350, 55029, 77213, 116774, 143048, 155428, 146830, 165468, 102400]
+
+    tri_x: [int; 3] = [76540, 85483, 90721]
+    tri_y: [int; 3] = [55291, 48697, 65580]
+
+    # Centered square bounding box of the SVG artwork (min 30.15, span 1987.70)
+    svg_min: int = 3015
+    svg_span: int = 198770
+    sz: int = size as int
+
+    py_i: u32 = 0
+    while py_i < size
+        sy: int = svg_min + (((py_i as int) * 2 + 1) * svg_span) / (sz * 2)
+        px_i: u32 = 0
+        while px_i < size
+            sx: int = svg_min + (((px_i as int) * 2 + 1) * svg_span) / (sz * 2)
+            if logo_pip(sx, sy, addr_of(head_x), addr_of(head_y), 14) or logo_pip(sx, sy, addr_of(tri_x), addr_of(tri_y), 3)
+                put_pixel(fb, x0 + px_i, y0 + py_i, COL_LOGO_TEAL)
+            else if logo_pip(sx, sy, addr_of(pent_x), addr_of(pent_y), 5)
+                put_pixel(fb, x0 + px_i, y0 + py_i, COL_LOGO_CORAL)
+            end
+            px_i += 1
+        end
+        py_i += 1
+    end
+end
+
+fn draw_banner(fb: *Framebuffer)
+    msg: [u64; 10] = [GLYPH_F, GLYPH_O, GLYPH_O, GLYPH_L, GLYPH_I, GLYPH_S, GLYPH_H, GLYPH_SPACE, GLYPH_O, GLYPH_S]
+    scale: u32 = 4
+    logo_sz: u32 = 80
+    gap: u32 = 20
+    if fb.width < 640
+        scale = 2
+        logo_sz = 48
+        gap = 12
+    end
+    cell: u32 = 9 * scale
+    text_w: u32 = 10 * cell - scale
+    text_h: u32 = 8 * scale
+    total_w: u32 = logo_sz + gap + text_w
+    total_h: u32 = logo_sz
+    if text_h > total_h -> total_h = text_h
+
+    start_x: u32 = 0
+    start_y: u32 = 0
+    if fb.width > total_w -> start_x = (fb.width - total_w) / 2
+    if fb.height > total_h -> start_y = (fb.height - total_h) / 2
+
+    # Accent banner bar behind logo and text
+    pad: u32 = 24
+    bx: u32 = 0
+    by: u32 = 0
+    if start_x > pad -> bx = start_x - pad
+    if start_y > pad -> by = start_y - pad
+    bw: u32 = total_w + pad * 2
+    bh: u32 = total_h + pad * 2
+    fill_rect(fb, bx, by, bw, bh, COL_ACCENT)
+    fill_rect(fb, bx + 4, by + 4, bw - 8, bh - 8, COL_DARK)
+
+    # Render official vector Foolish logo in original colors next to "FOOLISH OS"
+    draw_logo(fb, start_x, start_y + (total_h - logo_sz) / 2, logo_sz)
+
+    text_x: u32 = start_x + logo_sz + gap
+    text_y: u32 = start_y + (total_h - text_h) / 2
+    i: u32 = 0
+    while i < 10
+        gx: u32 = text_x + i * cell
+        draw_glyph_8x8(fb, msg[i], gx + 2, text_y + 2, scale, COL_SHADOW)
+        draw_glyph_8x8(fb, msg[i], gx, text_y, scale, COL_TEXT)
+        i += 1
+    end
+    compiler_barrier()
+end
+
+@abi("sysv")
+@export("kernel_main")
+@section(".text.boot")
+@used
+@noreturn
+fn kernel_main(info: *BootInfo)
+    if info != null and info.magic == BOOT_INFO_MAGIC and info.fb.base != 0
+        fb: *Framebuffer = addr_of(info.fb)
+        draw_checkerboard(fb, 32)
+        draw_banner(fb)
+    end
+    halt_forever()
+end

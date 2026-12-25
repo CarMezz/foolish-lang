@@ -1,0 +1,41 @@
+# Regression test #2: defer must run on explicit throw, runtime fl_throw, and isolate across returns
+
+fn inner_throw()
+    defer show "cleanup_inner"
+    throw "x"
+end
+
+fn inner_div0(d: int) -> int
+    defer show "cleanup_div0"
+    return 10 / d
+end
+
+fn multi_return(flag: bool) -> int
+    defer show "cleanup_mr"
+    if flag
+        return 1
+    end
+    return 2
+end
+
+try
+    inner_throw()
+catch e
+    show "caught1: " + e
+end
+
+try
+    defer show "cleanup_direct"
+    throw "direct"
+catch e
+    show "caught2: " + e
+end
+
+try
+    _ = inner_div0(0)
+catch e
+    show "caught3: " + e
+end
+
+show "mr1={multi_return(true)}"
+show "mr2={multi_return(false)}"

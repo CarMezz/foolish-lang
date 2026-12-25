@@ -1,0 +1,141 @@
+# tests/native/15_catch_null_oob.fooli — v2.1b regression test:
+# Catching [T; N] OOB (positive & negative), null *p deref, null p.field deref,
+# and null fn-pointer call in try/catch with full LIFO defer unwinding + 10000-iter stress loop.
+# Checks len(e) > 0 rather than exact message text so Stage 0 C99 and --native match byte-for-byte.
+
+raw struct Node
+    v: int
+end
+
+global g_log: int = 0
+global g_stress: int = 0
+
+fn push_event(code: int)
+    g_log = g_log * 10 + code
+end
+
+fn read_oob(idx: int) -> int
+    defer push_event(1)
+    defer push_event(2)
+    arr: [int; 3] = [10, 20, 30]
+    push_event(3)
+    return arr[idx]
+end
+
+fn deref_null_int(p: *int) -> int
+    defer push_event(4)
+    defer push_event(5)
+    push_event(6)
+    return *p
+end
+
+fn deref_null_field(pn: *Node) -> int
+    defer push_event(7)
+    push_event(8)
+    return pn.v
+end
+
+fn call_null_fn(f: fn(int) -> int) -> int
+    defer push_event(9)
+    return f(42)
+end
+
+fn stress_oob(idx: int) -> int
+    defer g_stress += 1
+    arr: [int; 3] = [1, 2, 3]
+    return arr[idx]
+end
+
+fn stress_null(p: *int) -> int
+    defer g_stress += 1
+    return *p
+end
+
+fn stress_field(pn: *Node) -> int
+    defer g_stress += 1
+    return pn.v
+end
+
+fn stress_fn(f: fn(int) -> int) -> int
+    defer g_stress += 1
+    return f(7)
+end
+
+# 1. [T; N] positive OOB with defer unwind
+g_log = 0
+c1 = false
+try
+    _ = read_oob(5)
+catch e
+    c1 = len(e) > 0
+end
+show "t1_oob_pos:{c1}:{g_log}"
+
+# 2. [T; N] negative OOB with defer unwind
+g_log = 0
+c2 = false
+try
+    _ = read_oob(-1)
+catch e
+    c2 = len(e) > 0
+end
+show "t2_oob_neg:{c2}:{g_log}"
+
+# 3. null *int dereference with defer unwind
+g_log = 0
+c3 = false
+pi: *int = null
+try
+    _ = deref_null_int(pi)
+catch e
+    c3 = len(e) > 0
+end
+show "t3_null_deref:{c3}:{g_log}"
+
+# 4. null *raw struct field dereference with defer unwind
+g_log = 0
+c4 = false
+pn: *Node = null
+try
+    _ = deref_null_field(pn)
+catch e
+    c4 = len(e) > 0
+end
+show "t4_null_field:{c4}:{g_log}"
+
+# 5. null fn-pointer call with defer unwind
+g_log = 0
+c5 = false
+nf: fn(int) -> int = null
+try
+    _ = call_null_fn(nf)
+catch e
+    c5 = len(e) > 0
+end
+show "t5_null_fn:{c5}:{g_log}"
+
+# 6. 10000-iteration stress loop catching OOB and null traps with defer unwind
+g_stress = 0
+caught_cnt: int = 0
+for i in 0..9999
+    kind = i % 5
+    try
+        if kind == 0
+            _ = stress_oob(5)
+        else if kind == 1
+            _ = stress_oob(-1)
+        else if kind == 2
+            _ = stress_null(pi)
+        else if kind == 3
+            _ = stress_field(pn)
+        else
+            _ = stress_fn(nf)
+        end
+    catch e
+        if len(e) > 0
+            caught_cnt += 1
+        end
+    end
+end
+show "t6_stress:{g_stress}:{caught_cnt}"
+show "v21b-catch-null-oob-ok"

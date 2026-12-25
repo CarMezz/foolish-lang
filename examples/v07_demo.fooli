@@ -1,0 +1,326 @@
+# Foolish v0.7 demo: Tri-Tier Memory (FTM)
+# ARC + Bacon-Rajan cycle detector + weak refs + linear zones (zone/keep) + telemetry
+
+struct Item
+    name: str
+    val: int
+    nums: int[]
+end
+
+struct Node
+    name: str
+    payload: int[]
+    next: Node
+end
+
+struct Holder
+    name: str
+    peer: Holder
+end
+
+struct Observer
+    tag: str
+    weak target: Holder
+end
+
+global g_saved_str: str = ""
+global g_log: str = ""
+
+fn arc_work(n: int) -> int
+    total = 0
+    for i in 0..n - 1
+        s = "arc-{i}"
+        xs = [i, i + 1, i + 2]
+        m: map[str, int]
+        m["a"] = i
+        it = Item(s, i, xs)
+        pair = (s, xs)
+        total += it.val + m["a"] + len(pair.1)
+    end
+    return total
+end
+
+fn make_cycle()
+    a = Node("alpha", [1, 2, 3], null)
+    b = Node("beta", [4, 5, 6], null)
+    a.next = b
+    b.next = a
+end
+
+fn make_holder_cycle_and_watch() -> Observer
+    h1 = Holder("h1", null)
+    h2 = Holder("h2", null)
+    h1.peer = h2
+    h2.peer = h1
+    return Observer("obs-cyc", h1)
+end
+
+fn make_temp_holder_and_watch() -> Observer
+    h = Holder("temp", null)
+    o = Observer("obs-arc", h)
+    assert o.target != null
+    assert o.target.name == "temp"
+    return o
+end
+
+fn make_zone_expr(n: int) -> Item
+    return zone
+        xs = [n, n * 2, n * 3]
+        keep Item("kept-{n}", n + 10, xs)
+    end
+end
+
+fn throw_inside_zone()
+    zone
+        defer g_log += "zdefer,"
+        s = "ephemeral-{123}"
+        xs = [10, 20, 30]
+        it = Item(s, len(xs), xs)
+        assert it.val == 3
+        throw "zone-boom"
+    end
+end
+
+fn test_clear_fn() -> int
+    li: int[] = [1, 2, 3, 4]
+    ls: str[] = ["one-{1}", "two-{2}", "three-{3}"]
+    ms: map[str, Item]
+    ms["k1"] = Item("v-{1}", 1, [1, 2])
+    ms["k2"] = Item("v-{2}", 2, [3, 4])
+    full6 = mem_stats()
+    clear(li)
+    clear(ls)
+    clear(ms)
+    clr6 = mem_stats()
+    assert len(li) == 0
+    assert len(ls) == 0
+    assert len(ms) == 0
+    assert clr6.live_objects < full6.live_objects
+    push(li, 99)
+    push(ls, "reused")
+    ms["k3"] = Item("reused", 3, [9])
+    assert li[0] == 99
+    assert ls[0] == "reused"
+    assert ms["k3"].val == 3
+    return full6.live_objects - clr6.live_objects
+end
+
+fn test_nested_promote_fn() -> (int, int)
+    b7 = mem_stats()
+    outer_it: Item = null
+    bucket: Item[] = []
+    tbl: map[str, Item]
+    zone
+        inner_res = zone
+            keep Item("nested-{7}", 7, [70, 71])
+        end
+        assert mem_stats().zone_bytes > 0
+        outer_it = inner_res
+        g_saved_str = "global-{8}"
+        push(bucket, Item("list-{9}", 9, [90]))
+        tbl["t"] = Item("map-{10}", 10, [100])
+    end
+    assert outer_it.name == "nested-7" and outer_it.nums[1] == 71
+    assert g_saved_str == "global-8"
+    assert bucket[0].name == "list-9" and bucket[0].nums[0] == 90
+    assert tbl["t"].name == "map-10" and tbl["t"].nums[0] == 100
+    assert mem_stats().promotions > b7.promotions
+    promos = mem_stats().promotions - b7.promotions
+
+    # Cycle + shared ref preservation across keep
+    mem_set_auto_collect(false)
+    cy = zone
+        n1 = Node("n1", [1, 2], null)
+        n2 = Node("n2", [3, 4], null)
+        n1.next = n2
+        n2.next = n1
+        keep n1
+    end
+    cy.name = "n1-updated"
+    assert cy.next.name == "n2"
+    assert cy.next.next.name == "n1-updated"
+    assert cy.next.next == cy
+    cy = null
+    freed7 = mem_collect_cycles()
+    assert freed7 >= 2
+
+    # Weak reference fixup across keep
+    hw_pair = zone
+        h = Holder("hw", null)
+        o = Observer("ow", h)
+        keep (h, o)
+    end
+    hw_pair.0.name = "hw-promoted"
+    assert hw_pair.1.target != null
+    assert hw_pair.1.target.name == "hw-promoted"
+    assert hw_pair.1.target == hw_pair.0
+    hw_pair = (null, hw_pair.1)
+    assert hw_pair.1.target == null
+
+    # Auto-collection threshold trigger (FL_AUTO_GC_THRESHOLD = 1024)
+    mem_set_auto_collect(true)
+    auto_b = mem_stats().cycles_collected
+    for i in 0..1500
+        make_cycle()
+    end
+    auto_after = mem_stats().cycles_collected
+    assert auto_after > auto_b
+
+    g_saved_str = ""
+    return (promos, freed7)
+end
+
+fn main()
+    # Clean baseline before tests
+    mem_set_auto_collect(true)
+    _ = mem_collect_cycles()
+
+    # 1. 50,000-iteration zone + keep loop (strings, lists, structs)
+    b1 = mem_stats()
+    zsum = 0
+    for i in 0..49999
+        v = zone
+            s = "item-{i}"
+            xs = [i, i + 1]
+            it = Item(s, i % 100, xs)
+            keep it.val + len(it.name) - len(it.name)
+        end
+        zsum += v
+    end
+    # Also test keeping heap objects out of zones repeatedly
+    kcheck = 0
+    for i in 0..1999
+        kept = make_zone_expr(i)
+        kcheck += kept.val + kept.nums[2]
+    end
+    s1 = mem_stats()
+    assert s1.zone_bytes == 0
+    assert s1.zone_resets >= b1.zone_resets + 52000
+    assert s1.live_objects == b1.live_objects
+    assert s1.live_bytes == b1.live_bytes
+    show "test1_zone_50k: ok zsum={zsum} kcheck={kcheck} resets={s1.zone_resets - b1.zone_resets}"
+
+    # 2. 10,000-iteration deterministic ARC storm (no zone)
+    b2 = mem_stats()
+    asum = arc_work(10000)
+    s2 = mem_stats()
+    assert s2.live_objects == b2.live_objects
+    assert s2.live_bytes == b2.live_bytes
+    assert s2.total_frees > b2.total_frees + 30000
+    show "test2_arc_10k: ok asum={asum} frees={s2.total_frees - b2.total_frees}"
+
+    # 3. Cyclic struct Node + Bacon-Rajan mem_collect_cycles()
+    mem_set_auto_collect(false)
+    b3 = mem_stats()
+    make_cycle()
+    mid3 = mem_stats()
+    assert mid3.live_objects > b3.live_objects
+    freed = mem_collect_cycles()
+    s3 = mem_stats()
+    assert freed >= 2
+    assert s3.cycles_collected >= b3.cycles_collected + 2
+    assert s3.live_objects == b3.live_objects
+    assert s3.live_bytes == b3.live_bytes
+    show "test3_cycles: ok freed={freed} leaked={s3.live_objects - b3.live_objects}"
+
+    # 4. weak references: ARC free, cycle GC free, zone->ARC, ARC->zone
+    b4 = mem_stats()
+    obs_arc = make_temp_holder_and_watch()
+    assert obs_arc.target == null
+    caught_weak = false
+    try
+        show obs_arc.target.name
+    catch err
+        caught_weak = true
+    end
+    assert caught_weak
+
+    obs_cyc = make_holder_cycle_and_watch()
+    assert obs_cyc.target != null
+    freed4 = mem_collect_cycles()
+    assert freed4 >= 2
+    assert obs_cyc.target == null
+
+    # ARC observer holding weak ref to zone-allocated target
+    obs_z = Observer("obs-z", null)
+    zone
+        zh = Holder("in-zone", null)
+        obs_z.target = zh
+        assert obs_z.target != null
+        assert obs_z.target.name == "in-zone"
+    end
+    assert obs_z.target == null
+
+    # Zone-allocated observer holding weak ref to outer ARC target
+    outer_h = Holder("outer-h", null)
+    zone
+        zobs = Observer("z-obs", outer_h)
+        assert zobs.target != null
+        assert zobs.target.name == "outer-h"
+    end
+    outer_h = null
+    obs_arc = null
+    obs_cyc = null
+    obs_z = null
+    _ = mem_collect_cycles()
+    s4 = mem_stats()
+    assert s4.zone_bytes == 0
+    assert s4.live_objects == b4.live_objects
+    assert s4.live_bytes == b4.live_bytes
+    mem_set_auto_collect(true)
+    show "test4_weak: ok caught_dead={caught_weak} cyc_freed={freed4}"
+
+    # 5. throw inside zone + try/catch + defer
+    b5 = mem_stats()
+    g_log = ""
+    caught_err = ""
+    try
+        defer g_log += "tdefer"
+        throw_inside_zone()
+    catch err
+        caught_err = err
+    end
+    assert caught_err == "zone-boom"
+    assert g_log == "zdefer,tdefer"
+    g_log = ""
+    caught_err = ""
+    s5 = mem_stats()
+    assert s5.zone_bytes == 0
+    assert s5.live_objects == b5.live_objects
+    assert s5.live_bytes == b5.live_bytes
+    show "test5_throw_zone: ok"
+
+    # 6. clear(list) and clear(map)
+    b6 = mem_stats()
+    dropped6 = test_clear_fn()
+    s6 = mem_stats()
+    assert dropped6 > 0
+    assert s6.live_objects == b6.live_objects
+    assert s6.live_bytes == b6.live_bytes
+    show "test6_clear: ok dropped={dropped6}"
+
+    # 7. Nested zone, auto-promotion on cross-tier write, cycle preservation across keep
+    b7 = mem_stats()
+    res7 = test_nested_promote_fn()
+    _ = mem_collect_cycles()
+    s7 = mem_stats()
+    assert s7.zone_bytes == 0
+    assert s7.live_objects == b7.live_objects
+    assert s7.live_bytes == b7.live_bytes
+    show "test7_nested_promote_keep: ok promos={res7.0} cyc_freed={res7.1}"
+
+    # 8. zone expression in condition, call arg, and show
+    if (zone
+        keep true
+    end)
+        arg_val = abs(zone
+            keep -42
+        end)
+        show zone
+            keep "test8_zone_expr: ok val={arg_val}"
+        end
+    end
+    show "v07_demo complete!"
+end
+
+main()

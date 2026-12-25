@@ -1,0 +1,321 @@
+# selfhost/toml.fooli — Built-in foolish.toml parser for Foolish v2.4.0 self-hosted compiler
+
+import "lexer.fooli"
+
+struct FoolishConfig
+    name: str
+    entry: str
+    output: str
+    target: str
+    cc: str
+    linker_script: str
+    freestanding: bool
+    has_freestanding: bool
+    libs: str[]
+    cflags: str[]
+    ldflags: str[]
+    ok: bool
+    exists: bool
+end
+
+struct TomlCursor
+    data: u8[]
+    pos: int
+    line: int
+end
+
+struct TomlStrRes
+    val: str
+    ok: bool
+end
+
+fn cfg_empty(exists: bool) -> FoolishConfig
+    libs: str[] = []
+    cflags: str[] = []
+    ldflags: str[] = []
+    return FoolishConfig("", "", "", "", "", "", false, false, libs, cflags, ldflags, false, exists)
+end
+
+fn cfg_normalize_lib(raw: str) -> str
+    if len(raw) == 0 -> return ""
+    if starts_with(raw, "-l") and len(raw) > 2 -> return raw
+    return "-l" + raw
+end
+
+fn toml_skip_ws_inline(cur: TomlCursor)
+    n = len(cur.data)
+    while cur.pos < n
+        b = cur.data[cur.pos]
+        if b == ' ' or b == '\t' or b == '\r'
+            cur.pos += 1
+        else
+            break
+        end
+    end
+end
+
+fn toml_skip_ws_and_comments(cur: TomlCursor)
+    n = len(cur.data)
+    while cur.pos < n
+        b = cur.data[cur.pos]
+        if b == ' ' or b == '\t' or b == '\r'
+            cur.pos += 1
+        else if b == '\n'
+            cur.pos += 1
+            cur.line += 1
+        else if b == '#'
+            while cur.pos < n and cur.data[cur.pos] != '\n'
+                cur.pos += 1
+            end
+        else
+            break
+        end
+    end
+end
+
+fn toml_parse_string(diag: DiagState, path: str, cur: TomlCursor) -> TomlStrRes
+    n = len(cur.data)
+    if cur.pos >= n
+        diag_error(diag, path, cur.line, 1, "Expected quoted string in foolish.toml")
+        return TomlStrRes("", false)
+    end
+    q = cur.data[cur.pos]
+    if q != '"' and q != '\''
+        diag_error(diag, path, cur.line, 1, "Expected quoted string in foolish.toml")
+        return TomlStrRes("", false)
+    end
+    cur.pos += 1
+    parts: str[] = []
+    while cur.pos < n and cur.data[cur.pos] != q
+        c = cur.data[cur.pos]
+        if c == '\n' or c == '\r'
+            diag_error(diag, path, cur.line, 1, "Unterminated string in foolish.toml")
+            return TomlStrRes("", false)
+        end
+        if q == '"' and c == '\\'
+            cur.pos += 1
+            if cur.pos >= n
+                diag_error(diag, path, cur.line, 1, "Unterminated escape in foolish.toml")
+                return TomlStrRes("", false)
+            end
+            e = cur.data[cur.pos]
+            if e == 'n'
+                push(parts, "\n")
+            else if e == 't'
+                push(parts, "\t")
+            else if e == 'r'
+                push(parts, "\r")
+            else if e == '\\'
+                push(parts, "\\")
+            else if e == '"'
+                push(parts, "\"")
+            else
+                ec = chr(e as int)
+                diag_error(diag, path, cur.line, 1, "Unknown escape '\\{ec}' in foolish.toml")
+                return TomlStrRes("", false)
+            end
+            cur.pos += 1
+        else
+            push(parts, chr(c as int))
+            cur.pos += 1
+        end
+    end
+    if cur.pos >= n or cur.data[cur.pos] != q
+        diag_error(diag, path, cur.line, 1, "Unterminated string in foolish.toml")
+        return TomlStrRes("", false)
+    end
+    cur.pos += 1
+    return TomlStrRes(join(parts, ""), true)
+end
+
+fn toml_match_kw(cur: TomlCursor, kw: str) -> bool
+    n = len(cur.data)
+    klen = len(kw)
+    if cur.pos + klen > n -> return false
+    k = 0
+    while k < klen
+        if cur.data[cur.pos + k] != (ord(substr(kw, k, 1)) as u8) -> return false
+        k += 1
+    end
+    if cur.pos + klen < n
+        nb = cur.data[cur.pos + klen]
+        if lex_is_alnum(nb) or nb == '_' -> return false
+    end
+    cur.pos += klen
+    return true
+end
+
+fn load_foolish_toml(path: str, diag: DiagState) -> FoolishConfig
+    if not file_exists(path)
+        return cfg_empty(false)
+    end
+    src_text = ""
+    raw_bytes: u8[] = []
+    try
+        src_text = read_file(path)
+        raw_bytes = read_bytes(path)
+    catch _e
+        diag_error(diag, path, 0, 0, "Cannot open file '{path}'")
+        return cfg_empty(true)
+    end
+    diag_register(diag, path, src_text)
+
+    cfg = cfg_empty(true)
+    cur = TomlCursor(raw_bytes, 0, 1)
+    n = len(raw_bytes)
+
+    while cur.pos < n
+        toml_skip_ws_and_comments(cur)
+        if cur.pos >= n -> break
+
+        if cur.data[cur.pos] == '['
+            cur.pos += 1
+            while cur.pos < n and cur.data[cur.pos] != ']' and cur.data[cur.pos] != '\n' and cur.data[cur.pos] != '\r'
+                cur.pos += 1
+            end
+            if cur.pos >= n or cur.data[cur.pos] != ']'
+                diag_error(diag, path, cur.line, 1, "Unterminated section header in foolish.toml")
+                return cfg_empty(true)
+            end
+            cur.pos += 1
+            toml_skip_ws_inline(cur)
+            if cur.pos < n and cur.data[cur.pos] == '#'
+                while cur.pos < n and cur.data[cur.pos] != '\n'
+                    cur.pos += 1
+                end
+            end
+            if cur.pos < n and cur.data[cur.pos] != '\n'
+                diag_error(diag, path, cur.line, 1, "Unexpected trailing characters after section header")
+                return cfg_empty(true)
+            end
+            continue
+        end
+
+        kstart = cur.pos
+        while cur.pos < n and (lex_is_alnum(cur.data[cur.pos]) or cur.data[cur.pos] == '_' or cur.data[cur.pos] == '-')
+            cur.pos += 1
+        end
+        if cur.pos == kstart
+            diag_error(diag, path, cur.line, 1, "Expected key in foolish.toml")
+            return cfg_empty(true)
+        end
+        key = lex_bytes_to_str(cur.data, kstart, cur.pos)
+        toml_skip_ws_inline(cur)
+        if cur.pos >= n or cur.data[cur.pos] != '='
+            diag_error(diag, path, cur.line, 1, "Expected '=' after key in foolish.toml")
+            return cfg_empty(true)
+        end
+        cur.pos += 1
+        toml_skip_ws_inline(cur)
+
+        if key == "name" or key == "entry" or key == "output" or key == "target" or key == "cc" or key == "linker_script"
+            sr = toml_parse_string(diag, path, cur)
+            if not sr.ok -> return cfg_empty(true)
+            if key == "name"
+                cfg.name = sr.val
+            else if key == "entry"
+                cfg.entry = sr.val
+            else if key == "output"
+                cfg.output = sr.val
+            else if key == "target"
+                cfg.target = sr.val
+            else if key == "cc"
+                cfg.cc = sr.val
+            else
+                cfg.linker_script = sr.val
+            end
+        else if key == "freestanding"
+            if toml_match_kw(cur, "true")
+                cfg.freestanding = true
+                cfg.has_freestanding = true
+            else if toml_match_kw(cur, "false")
+                cfg.freestanding = false
+                cfg.has_freestanding = true
+            else
+                diag_error(diag, path, cur.line, 1, "Field 'freestanding' must be true or false")
+                return cfg_empty(true)
+            end
+        else if key == "libs" or key == "cflags" or key == "ldflags"
+            if cur.pos >= n or cur.data[cur.pos] != '['
+                diag_error(diag, path, cur.line, 1, "Field '{key}' must be a string array like [\"...\"]")
+                return cfg_empty(true)
+            end
+            cur.pos += 1
+            while true
+                toml_skip_ws_and_comments(cur)
+                if cur.pos < n and cur.data[cur.pos] == ']'
+                    cur.pos += 1
+                    break
+                end
+                sr = toml_parse_string(diag, path, cur)
+                if not sr.ok -> return cfg_empty(true)
+                if key == "libs"
+                    lf = cfg_normalize_lib(sr.val)
+                    if len(lf) > 0 -> push(cfg.libs, lf)
+                else if key == "cflags"
+                    push(cfg.cflags, sr.val)
+                else
+                    push(cfg.ldflags, sr.val)
+                end
+                toml_skip_ws_and_comments(cur)
+                if cur.pos < n and cur.data[cur.pos] == ','
+                    cur.pos += 1
+                    continue
+                end
+                if cur.pos < n and cur.data[cur.pos] == ']'
+                    cur.pos += 1
+                    break
+                end
+                diag_error(diag, path, cur.line, 1, "Expected ',' or ']' in '{key}' array")
+                return cfg_empty(true)
+            end
+        else
+            # Skip unknown key value cleanly
+            if cur.pos < n and (cur.data[cur.pos] == '"' or cur.data[cur.pos] == '\'')
+                sr = toml_parse_string(diag, path, cur)
+                if not sr.ok -> return cfg_empty(true)
+            else if cur.pos < n and cur.data[cur.pos] == '['
+                depth = 1
+                cur.pos += 1
+                while cur.pos < n and depth > 0
+                    b = cur.data[cur.pos]
+                    if b == '"' or b == '\''
+                        sr = toml_parse_string(diag, path, cur)
+                        if not sr.ok -> return cfg_empty(true)
+                        continue
+                    end
+                    if b == '\n'
+                        cur.line += 1
+                    else if b == '['
+                        depth += 1
+                    else if b == ']'
+                        depth -= 1
+                    end
+                    cur.pos += 1
+                end
+            else
+                while cur.pos < n and cur.data[cur.pos] != '\n' and cur.data[cur.pos] != '\r' and cur.data[cur.pos] != '#'
+                    cur.pos += 1
+                end
+            end
+        end
+
+        toml_skip_ws_inline(cur)
+        if cur.pos < n and cur.data[cur.pos] == '#'
+            while cur.pos < n and cur.data[cur.pos] != '\n'
+                cur.pos += 1
+            end
+        end
+        if cur.pos < n and cur.data[cur.pos] != '\n'
+            diag_error(diag, path, cur.line, 1, "Unexpected trailing characters on line in foolish.toml")
+            return cfg_empty(true)
+        end
+    end
+
+    if len(cfg.entry) == 0
+        diag_error(diag, path, 0, 0, "Missing required field 'entry' in foolish.toml")
+        return cfg_empty(true)
+    end
+    cfg.ok = true
+    return cfg
+end

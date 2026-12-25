@@ -1,0 +1,1246 @@
+# selfhost/lexer.fooli — Pure Foolish lexer and diagnostics for Foolish v1.2a
+
+enum TokKind
+    Eof
+    Newline
+
+    IntLit
+    FloatLit
+    StrLit
+    U16StrLit
+    Ident
+
+    # Keywords
+    KwInt
+    KwI8
+    KwI16
+    KwI32
+    KwU8
+    KwU16
+    KwU32
+    KwU64
+    KwFloat
+    KwBool
+    KwStr
+    KwPtr
+    KwNull
+    KwMap
+    KwTrue
+    KwFalse
+    KwAnd
+    KwOr
+    KwNot
+    KwAs
+    KwShow
+    KwAsk
+    KwLabel
+    KwGoto
+    KwStop
+    KwIf
+    KwElse
+    KwEnd
+    KwRepeat
+    KwFor
+    KwIn
+    KwWhile
+    KwBreak
+    KwContinue
+    KwFn
+    KwReturn
+    KwConst
+    KwGlobal
+    KwExtern
+    KwStruct
+    KwEnum
+    KwMatch
+    KwCase
+    KwTry
+    KwCatch
+    KwThrow
+    KwDefer
+    KwAsm
+    KwAssert
+    KwZone
+    KwKeep
+    KwImport
+
+    # Operators & punctuation
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Shl
+    Shr
+    Eq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    EqEq
+    Neq
+    Lt
+    Le
+    Gt
+    Ge
+    Arrow
+    DotDot
+    Dot
+    Colon
+    Semi
+    Comma
+    LParen
+    RParen
+    LBracket
+    RBracket
+    At
+end
+
+struct Token
+    kind: TokKind
+    text: str
+    file: str
+    line: int
+    col: int
+    int_val: int
+    u64_val: u64
+    is_u64: bool
+    is_char: bool
+    is_multiline: bool
+    float_val: float
+end
+
+extern "unistd.h" fn write(fd: i32, buf: str, count: u64) -> int
+
+struct DiagState
+    files: str[]
+    sources: str[]
+    had_error: bool
+    error_msg: str
+    warn_enabled: bool
+    warn_deny: bool
+    warn_count: int
+    warn_files: str[]
+    warn_lines: int[]
+    warn_cols: int[]
+    warn_msgs: str[]
+end
+
+struct LexResult
+    tokens: Token[]
+    ok: bool
+end
+
+struct ScanCursor
+    pos: int
+    line: int
+    col: int
+    ok: bool
+end
+
+fn diag_eprintln(msg: str)
+    s = msg + "\n"
+    _ = write(2, s, len(s) as u64)
+end
+
+fn diag_new() -> DiagState
+    fs: str[] = []
+    ss: str[] = []
+    wfs: str[] = []
+    wls: int[] = []
+    wcs: int[] = []
+    wms: str[] = []
+    return DiagState(fs, ss, false, "", true, false, 0, wfs, wls, wcs, wms)
+end
+
+fn diag_set_warnings(diag: DiagState, enabled: bool, deny: bool)
+    diag.warn_enabled = enabled
+    diag.warn_deny = deny
+end
+
+fn diag_warn_seen(diag: DiagState, file: str, line: int, col: int, msg: str) -> bool
+    f = file
+    if len(f) == 0 -> f = "<input>"
+    i = 0
+    while i < len(diag.warn_msgs)
+        if diag.warn_lines[i] == line and diag.warn_cols[i] == col and diag.warn_files[i] == f and diag.warn_msgs[i] == msg
+            return true
+        end
+        i += 1
+    end
+    push(diag.warn_files, f)
+    push(diag.warn_lines, line)
+    push(diag.warn_cols, col)
+    push(diag.warn_msgs, msg)
+    return false
+end
+
+fn diag_register(diag: DiagState, file: str, src: str)
+    i = 0
+    while i < len(diag.files)
+        if diag.files[i] == file
+            diag.sources[i] = src
+            return
+        end
+        i += 1
+    end
+    push(diag.files, file)
+    push(diag.sources, src)
+end
+
+fn diag_lookup(diag: DiagState, file: str) -> str
+    i = 0
+    while i < len(diag.files)
+        if diag.files[i] == file
+            return diag.sources[i]
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn diag_has_source(diag: DiagState, file: str) -> bool
+    i = 0
+    while i < len(diag.files)
+        if diag.files[i] == file
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+fn diag_extract_line(src: str, target_line: int) -> str
+    if target_line <= 0 -> return ""
+    cur_line = 1
+    slen = len(src)
+    i = 0
+    while i < slen and cur_line < target_line
+        ch = substr(src, i, 1)
+        if ch == "\r"
+            i += 1
+            if i < slen and substr(src, i, 1) == "\n"
+                i += 1
+            end
+            cur_line += 1
+        else if ch == "\n"
+            i += 1
+            cur_line += 1
+        else
+            i += 1
+        end
+    end
+    if cur_line != target_line -> return ""
+    start = i
+    while i < slen
+        ch = substr(src, i, 1)
+        if ch == "\n" or ch == "\r" -> break
+        i += 1
+    end
+    return substr(src, start, i - start)
+end
+
+fn diag_pad_left(s: str, width: int) -> str
+    parts: str[] = []
+    pad = width - len(s)
+    i = 0
+    while i < pad
+        push(parts, " ")
+        i += 1
+    end
+    push(parts, s)
+    return join(parts, "")
+end
+
+fn diag_format_snippet(src: str, line: int, col: int, span: int) -> str
+    if line <= 0 -> return ""
+    line_text = diag_extract_line(src, line)
+    num_str = to_str(line)
+    num_w = len(num_str)
+    if num_w < 3 -> num_w = 3
+
+    out: str[] = []
+    push(out, "\n ")
+    push(out, diag_pad_left(num_str, num_w))
+    push(out, " | ")
+    push(out, line_text)
+    push(out, "\n ")
+    push(out, diag_pad_left("", num_w))
+    push(out, " | ")
+
+    target_idx = 0
+    if col > 0 -> target_idx = col - 1
+    ltext_len = len(line_text)
+    i = 0
+    while i < target_idx
+        if i < ltext_len and substr(line_text, i, 1) == "\t"
+            push(out, "\t")
+        else
+            push(out, " ")
+        end
+        i += 1
+    end
+    push(out, "^")
+    k = 1
+    while k < span
+        push(out, "~")
+        k += 1
+    end
+    return join(out, "")
+end
+
+fn diag_error_span(diag: DiagState, file: str, line: int, col: int, span: int, msg: str)
+    diag.had_error = true
+    fname = file
+    if len(fname) == 0 -> fname = "<input>"
+    header = "Error [{fname}:{line}:{col}]: {msg}"
+    if line > 0 and diag_has_source(diag, file)
+        src = diag_lookup(diag, file)
+        diag.error_msg = header + diag_format_snippet(src, line, col, span)
+    else
+        diag.error_msg = header
+    end
+end
+
+fn diag_error(diag: DiagState, file: str, line: int, col: int, msg: str)
+    diag_error_span(diag, file, line, col, 1, msg)
+end
+
+fn diag_warn_span(diag: DiagState, file: str, line: int, col: int, span: int, msg: str)
+    if not diag.warn_enabled -> return
+    if diag_warn_seen(diag, file, line, col, msg) -> return
+    diag.warn_count += 1
+    fname = file
+    if len(fname) == 0 -> fname = "<input>"
+    kind = "Warning"
+    if diag.warn_deny
+        kind = "Error"
+        diag.had_error = true
+    end
+    header = "{kind} [{fname}:{line}:{col}]: {msg}"
+    formatted = header
+    if line > 0 and diag_has_source(diag, file)
+        src = diag_lookup(diag, file)
+        formatted = header + diag_format_snippet(src, line, col, span)
+    end
+    if diag.warn_deny and len(diag.error_msg) == 0
+        diag.error_msg = ""
+    end
+    diag_eprintln(formatted)
+end
+
+fn diag_warn(diag: DiagState, file: str, line: int, col: int, msg: str)
+    diag_warn_span(diag, file, line, col, 1, msg)
+end
+
+fn tok_make(kind: TokKind, text: str, file: str, line: int, col: int) -> Token
+    return Token(kind, text, file, line, col, 0, 0, false, false, false, 0.0)
+end
+
+fn tok_name(kind: TokKind) -> str
+    match kind
+        case TokKind.Eof        -> return "end of file"
+        case TokKind.Newline    -> return "newline"
+        case TokKind.IntLit     -> return "integer"
+        case TokKind.FloatLit   -> return "float"
+        case TokKind.StrLit     -> return "string"
+        case TokKind.U16StrLit  -> return "UTF-16 string"
+        case TokKind.Ident      -> return "identifier"
+        case TokKind.KwInt      -> return "'int'"
+        case TokKind.KwI8       -> return "'i8'"
+        case TokKind.KwI16      -> return "'i16'"
+        case TokKind.KwI32      -> return "'i32'"
+        case TokKind.KwU8       -> return "'u8'"
+        case TokKind.KwU16      -> return "'u16'"
+        case TokKind.KwU32      -> return "'u32'"
+        case TokKind.KwU64      -> return "'u64'"
+        case TokKind.KwFloat    -> return "'float'"
+        case TokKind.KwBool     -> return "'bool'"
+        case TokKind.KwStr      -> return "'str'"
+        case TokKind.KwPtr      -> return "'ptr'"
+        case TokKind.KwNull     -> return "'null'"
+        case TokKind.KwMap      -> return "'map'"
+        case TokKind.KwTrue     -> return "'true'"
+        case TokKind.KwFalse    -> return "'false'"
+        case TokKind.KwAnd      -> return "'and'"
+        case TokKind.KwOr       -> return "'or'"
+        case TokKind.KwNot      -> return "'not'"
+        case TokKind.KwAs       -> return "'as'"
+        case TokKind.KwShow     -> return "'show'"
+        case TokKind.KwAsk      -> return "'ask'"
+        case TokKind.KwLabel    -> return "'label'"
+        case TokKind.KwGoto     -> return "'goto'"
+        case TokKind.KwStop     -> return "'stop'"
+        case TokKind.KwIf       -> return "'if'"
+        case TokKind.KwElse     -> return "'else'"
+        case TokKind.KwEnd      -> return "'end'"
+        case TokKind.KwRepeat   -> return "'repeat'"
+        case TokKind.KwFor      -> return "'for'"
+        case TokKind.KwIn       -> return "'in'"
+        case TokKind.KwWhile    -> return "'while'"
+        case TokKind.KwBreak    -> return "'break'"
+        case TokKind.KwContinue -> return "'continue'"
+        case TokKind.KwFn       -> return "'fn'"
+        case TokKind.KwReturn   -> return "'return'"
+        case TokKind.KwConst    -> return "'const'"
+        case TokKind.KwGlobal   -> return "'global'"
+        case TokKind.KwExtern   -> return "'extern'"
+        case TokKind.KwStruct   -> return "'struct'"
+        case TokKind.KwEnum     -> return "'enum'"
+        case TokKind.KwMatch    -> return "'match'"
+        case TokKind.KwCase     -> return "'case'"
+        case TokKind.KwTry      -> return "'try'"
+        case TokKind.KwCatch    -> return "'catch'"
+        case TokKind.KwThrow    -> return "'throw'"
+        case TokKind.KwDefer    -> return "'defer'"
+        case TokKind.KwAsm      -> return "'asm'"
+        case TokKind.KwAssert   -> return "'assert'"
+        case TokKind.KwZone     -> return "'zone'"
+        case TokKind.KwKeep     -> return "'keep'"
+        case TokKind.KwImport   -> return "'import'"
+        case TokKind.Plus       -> return "'+'"
+        case TokKind.Minus      -> return "'-'"
+        case TokKind.Star       -> return "'*'"
+        case TokKind.Slash      -> return "'/'"
+        case TokKind.Percent    -> return "'%'"
+        case TokKind.Amp        -> return "'&'"
+        case TokKind.Pipe       -> return "'|'"
+        case TokKind.Caret      -> return "'^'"
+        case TokKind.Tilde      -> return "'~'"
+        case TokKind.Shl        -> return "'<<'"
+        case TokKind.Shr        -> return "'>>'"
+        case TokKind.Eq         -> return "'='"
+        case TokKind.PlusEq     -> return "'+='"
+        case TokKind.MinusEq    -> return "'-='"
+        case TokKind.StarEq     -> return "'*='"
+        case TokKind.SlashEq    -> return "'/='"
+        case TokKind.PercentEq  -> return "'%='"
+        case TokKind.AmpEq      -> return "'&='"
+        case TokKind.PipeEq     -> return "'|='"
+        case TokKind.CaretEq    -> return "'^='"
+        case TokKind.ShlEq      -> return "'<<='"
+        case TokKind.ShrEq      -> return "'>>='"
+        case TokKind.EqEq       -> return "'=='"
+        case TokKind.Neq        -> return "'!='"
+        case TokKind.Lt         -> return "'<'"
+        case TokKind.Le         -> return "'<='"
+        case TokKind.Gt         -> return "'>'"
+        case TokKind.Ge         -> return "'>='"
+        case TokKind.Arrow      -> return "'->'"
+        case TokKind.DotDot     -> return "'..'"
+        case TokKind.Dot        -> return "'.'"
+        case TokKind.Colon      -> return "':'"
+        case TokKind.Semi       -> return "';'"
+        case TokKind.Comma      -> return "','"
+        case TokKind.LParen     -> return "'('"
+        case TokKind.RParen     -> return "')'"
+        case TokKind.LBracket   -> return "'['"
+        case TokKind.RBracket   -> return "']'"
+        case TokKind.At         -> return "'@'"
+    end
+    return "token"
+end
+
+fn lex_keyword_kind(word: str) -> TokKind
+    match word
+        case "and"      -> return TokKind.KwAnd
+        case "as"       -> return TokKind.KwAs
+        case "ask"      -> return TokKind.KwAsk
+        case "asm"      -> return TokKind.KwAsm
+        case "assert"   -> return TokKind.KwAssert
+        case "bool"     -> return TokKind.KwBool
+        case "break"    -> return TokKind.KwBreak
+        case "case"     -> return TokKind.KwCase
+        case "catch"    -> return TokKind.KwCatch
+        case "const"    -> return TokKind.KwConst
+        case "continue" -> return TokKind.KwContinue
+        case "defer"    -> return TokKind.KwDefer
+        case "else"     -> return TokKind.KwElse
+        case "end"      -> return TokKind.KwEnd
+        case "enum"     -> return TokKind.KwEnum
+        case "extern"   -> return TokKind.KwExtern
+        case "false"    -> return TokKind.KwFalse
+        case "float"    -> return TokKind.KwFloat
+        case "fn"       -> return TokKind.KwFn
+        case "for"      -> return TokKind.KwFor
+        case "global"   -> return TokKind.KwGlobal
+        case "goto"     -> return TokKind.KwGoto
+        case "i8"       -> return TokKind.KwI8
+        case "i16"      -> return TokKind.KwI16
+        case "i32"      -> return TokKind.KwI32
+        case "if"       -> return TokKind.KwIf
+        case "import"   -> return TokKind.KwImport
+        case "in"       -> return TokKind.KwIn
+        case "int"      -> return TokKind.KwInt
+        case "keep"     -> return TokKind.KwKeep
+        case "label"    -> return TokKind.KwLabel
+        case "map"      -> return TokKind.KwMap
+        case "match"    -> return TokKind.KwMatch
+        case "not"      -> return TokKind.KwNot
+        case "null"     -> return TokKind.KwNull
+        case "or"       -> return TokKind.KwOr
+        case "ptr"      -> return TokKind.KwPtr
+        case "repeat"   -> return TokKind.KwRepeat
+        case "return"   -> return TokKind.KwReturn
+        case "show"     -> return TokKind.KwShow
+        case "stop"     -> return TokKind.KwStop
+        case "str"      -> return TokKind.KwStr
+        case "struct"   -> return TokKind.KwStruct
+        case "throw"    -> return TokKind.KwThrow
+        case "true"     -> return TokKind.KwTrue
+        case "try"      -> return TokKind.KwTry
+        case "u8"       -> return TokKind.KwU8
+        case "u16"      -> return TokKind.KwU16
+        case "u32"      -> return TokKind.KwU32
+        case "u64"      -> return TokKind.KwU64
+        case "while"    -> return TokKind.KwWhile
+        case "zone"     -> return TokKind.KwZone
+        else            -> return TokKind.Ident
+    end
+    return TokKind.Ident
+end
+
+fn lex_is_digit(b: u8) -> bool = b >= '0' and b <= '9'
+
+fn lex_is_alpha(b: u8) -> bool
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+end
+
+fn lex_is_alnum(b: u8) -> bool = lex_is_alpha(b) or lex_is_digit(b)
+
+fn lex_is_ident_start(b: u8) -> bool = lex_is_alpha(b) or b == '_'
+
+fn lex_is_ident_cont(b: u8) -> bool = lex_is_alnum(b) or b == '_'
+
+fn lex_is_print(b: u8) -> bool = b >= 32 and b <= 126
+
+fn lex_hex_val(b: u8) -> int
+    if b >= '0' and b <= '9' -> return (b - '0') as int
+    if b >= 'a' and b <= 'f' -> return (b - 'a') as int + 10
+    if b >= 'A' and b <= 'F' -> return (b - 'A') as int + 10
+    return -1
+end
+
+fn lex_bytes_to_str(data: u8[], start: int, end_idx: int) -> str
+    if end_idx <= start -> return ""
+    parts: str[] = []
+    i = start
+    while i < end_idx
+        push(parts, chr(data[i] as int))
+        i += 1
+    end
+    return join(parts, "")
+end
+
+fn lex_str_to_bytes(s: str) -> u8[]
+    out: u8[] = []
+    slen = len(s)
+    i = 0
+    while i < slen
+        ch = substr(s, i, 1)
+        push(out, ord(ch) as u8)
+        i += 1
+    end
+    return out
+end
+
+fn lex_scan_string_body(diag: DiagState, file: str, data: u8[], n: int, cur: ScanCursor, str_line: int, str_col: int, multiline: bool) -> bool
+    brace_depth = 0
+    open_brace_line = cur.line
+    open_brace_col = cur.col
+
+    while cur.pos < n
+        b = data[cur.pos]
+        if b == '\n' or b == '\r'
+            if not multiline -> break
+            if b == '\r' and cur.pos + 1 < n and data[cur.pos + 1] == '\n'
+                cur.pos += 2
+            else
+                cur.pos += 1
+            end
+            cur.line += 1
+            cur.col = 1
+            continue
+        end
+
+        if brace_depth == 0
+            if b == '\\'
+                cur.pos += 1
+                cur.col += 1
+                if cur.pos >= n -> break
+                nb = data[cur.pos]
+                if nb == '\n' or nb == '\r'
+                    if not multiline -> break
+                    if nb == '\r' and cur.pos + 1 < n and data[cur.pos + 1] == '\n'
+                        cur.pos += 2
+                    else
+                        cur.pos += 1
+                    end
+                    cur.line += 1
+                    cur.col = 1
+                    continue
+                end
+                cur.pos += 1
+                cur.col += 1
+                continue
+            end
+            if b == '{'
+                if cur.pos + 1 < n and data[cur.pos + 1] == '{'
+                    cur.pos += 2
+                    cur.col += 2
+                    continue
+                end
+                open_brace_line = cur.line
+                open_brace_col = cur.col
+                brace_depth = 1
+                cur.pos += 1
+                cur.col += 1
+                continue
+            end
+            if b == '}'
+                if cur.pos + 1 < n and data[cur.pos + 1] == '}'
+                    cur.pos += 2
+                    cur.col += 2
+                    continue
+                end
+                cur.pos += 1
+                cur.col += 1
+                continue
+            end
+            if multiline
+                if b == '"' and cur.pos + 2 < n and data[cur.pos + 1] == '"' and data[cur.pos + 2] == '"'
+                    cur.pos += 3
+                    cur.col += 3
+                    cur.ok = true
+                    return true
+                end
+                cur.pos += 1
+                cur.col += 1
+                continue
+            end
+            if b == '"'
+                cur.pos += 1
+                cur.col += 1
+                cur.ok = true
+                return true
+            end
+            cur.pos += 1
+            cur.col += 1
+        else
+            if b == '"'
+                inner_line = cur.line
+                inner_col = cur.col
+                inner_ml = (cur.pos + 2 < n and data[cur.pos + 1] == '"' and data[cur.pos + 2] == '"')
+                if inner_ml
+                    cur.pos += 3
+                    cur.col += 3
+                else
+                    cur.pos += 1
+                    cur.col += 1
+                end
+                if not lex_scan_string_body(diag, file, data, n, cur, inner_line, inner_col, inner_ml)
+                    cur.ok = false
+                    return false
+                end
+                continue
+            end
+            if b == '{'
+                brace_depth += 1
+                cur.pos += 1
+                cur.col += 1
+                continue
+            end
+            if b == '}'
+                brace_depth -= 1
+                cur.pos += 1
+                cur.col += 1
+                continue
+            end
+            cur.pos += 1
+            cur.col += 1
+        end
+    end
+
+    cur.ok = false
+    if brace_depth > 0
+        diag_error(diag, file, open_brace_line, open_brace_col, "Unclosed '{{' in string interpolation")
+    else if multiline
+        diag_error(diag, file, str_line, str_col, "Unterminated multiline string literal")
+    else
+        diag_error(diag, file, str_line, str_col, "Unterminated string literal")
+    end
+    return false
+end
+
+fn lex_bytes_at(diag: DiagState, file: str, data: u8[], start_line: int, start_col: int) -> LexResult
+    tokens: Token[] = []
+    n = len(data)
+    i = 0
+    line = start_line
+    col = start_col
+    max_u64: u64 = 0xFFFFFFFFFFFFFFFF
+    max_i64_u: u64 = 0x7FFFFFFFFFFFFFFF
+
+    if start_line == 1 and start_col == 1 and n >= 3 and data[0] == 0xEF and data[1] == 0xBB and data[2] == 0xBF
+        i = 3
+    end
+
+    while i < n
+        b = data[i]
+
+        # Horizontal whitespace
+        if b == ' ' or b == '\t' or b == 11 or b == 12
+            i += 1
+            col += 1
+            continue
+        end
+
+        # Comments
+        if b == '#'
+            while i < n and data[i] != '\n' and data[i] != '\r'
+                i += 1
+                col += 1
+            end
+            continue
+        end
+
+        # Newlines (collapsed)
+        if b == '\n' or b == '\r'
+            tok_line = line
+            tok_col = col
+            if b == '\r' and i + 1 < n and data[i + 1] == '\n'
+                i += 2
+            else
+                i += 1
+            end
+            line += 1
+            col = 1
+            if len(tokens) > 0 and tokens[len(tokens) - 1].kind != TokKind.Newline
+                push(tokens, tok_make(TokKind.Newline, "\n", file, tok_line, tok_col))
+            end
+            continue
+        end
+
+        # Character literal 'A' (type u8)
+        if b == '\''
+            start = i
+            s_line = line
+            s_col = col
+            i += 1
+            col += 1
+            if i >= n or data[i] == '\n' or data[i] == '\r'
+                diag_error(diag, file, s_line, s_col, "Unterminated character literal")
+                return LexResult(tokens, false)
+            end
+            if data[i] == '\''
+                diag_error(diag, file, s_line, s_col, "Empty character literal")
+                return LexResult(tokens, false)
+            end
+            byte_val: u8 = 0
+            if data[i] == '\\'
+                i += 1
+                col += 1
+                if i >= n
+                    diag_error(diag, file, s_line, s_col, "Unterminated character literal")
+                    return LexResult(tokens, false)
+                end
+                eb = data[i]
+                if eb == 'n'
+                    byte_val = '\n'
+                else if eb == 't'
+                    byte_val = '\t'
+                else if eb == 'r'
+                    byte_val = '\r'
+                else if eb == '0'
+                    byte_val = '\0'
+                else if eb == '\\'
+                    byte_val = '\\'
+                else if eb == '\''
+                    byte_val = '\''
+                else if eb == '"'
+                    byte_val = '"'
+                else
+                    ch_s = chr(eb as int)
+                    diag_error(diag, file, s_line, col - 1, "Unknown escape sequence '\\{ch_s}' in char literal")
+                    return LexResult(tokens, false)
+                end
+                i += 1
+                col += 1
+            else
+                byte_val = data[i]
+                i += 1
+                col += 1
+            end
+            if i >= n or data[i] != '\''
+                diag_error(diag, file, s_line, s_col, "Expected closing ''' in character literal")
+                return LexResult(tokens, false)
+            end
+            i += 1
+            col += 1
+            tok = tok_make(TokKind.IntLit, lex_bytes_to_str(data, start, i), file, s_line, s_col)
+            tok.int_val = byte_val as int
+            tok.u64_val = byte_val as u64
+            tok.is_u64 = false
+            tok.is_char = true
+            push(tokens, tok)
+            continue
+        end
+
+        # String literal "..." or multiline """..."""
+        if b == '"'
+            start = i
+            s_line = line
+            s_col = col
+            multiline = (i + 2 < n and data[i + 1] == '"' and data[i + 2] == '"')
+            if multiline
+                i += 3
+                col += 3
+            else
+                i += 1
+                col += 1
+            end
+            cur = ScanCursor(i, line, col, true)
+            if not lex_scan_string_body(diag, file, data, n, cur, s_line, s_col, multiline)
+                return LexResult(tokens, false)
+            end
+            i = cur.pos
+            line = cur.line
+            col = cur.col
+            tok = tok_make(TokKind.StrLit, lex_bytes_to_str(data, start, i), file, s_line, s_col)
+            tok.is_multiline = multiline
+            push(tokens, tok)
+            continue
+        end
+
+        # Hex (0x...) and binary (0b...) integer literals
+        if b == '0' and i + 1 < n and (data[i + 1] == 'x' or data[i + 1] == 'X' or data[i + 1] == 'b' or data[i + 1] == 'B')
+            start = i
+            s_line = line
+            s_col = col
+            is_hex = (data[i + 1] == 'x' or data[i + 1] == 'X')
+            base: u64 = 2
+            kind_name = "binary"
+            kind_cap = "Binary"
+            if is_hex
+                base = 16
+                kind_name = "hex"
+                kind_cap = "Hex"
+            end
+            i += 2
+            col += 2
+
+            val: u64 = 0
+            digits = 0
+            last_us = false
+            while i < n
+                db = data[i]
+                if db == '_'
+                    if digits == 0 or last_us
+                        diag_error(diag, file, line, col, "Invalid '_' in {kind_name} literal")
+                        return LexResult(tokens, false)
+                    end
+                    last_us = true
+                    i += 1
+                    col += 1
+                    continue
+                end
+                d = -1
+                if is_hex
+                    d = lex_hex_val(db)
+                else if db == '0' or db == '1'
+                    d = (db - '0') as int
+                end
+                if d < 0 -> break
+                if val > (max_u64 - (d as u64)) / base
+                    diag_error(diag, file, s_line, s_col, "{kind_cap} literal out of 64-bit range")
+                    return LexResult(tokens, false)
+                end
+                val = val * base + (d as u64)
+                digits += 1
+                last_us = false
+                i += 1
+                col += 1
+            end
+
+            if digits == 0 or last_us
+                diag_error(diag, file, s_line, s_col, "Malformed {kind_name} literal")
+                return LexResult(tokens, false)
+            end
+            if i < n and (lex_is_alnum(data[i]) or data[i] == '_')
+                diag_error(diag, file, s_line, s_col, "Invalid digit in {kind_name} literal")
+                return LexResult(tokens, false)
+            end
+
+            tok = tok_make(TokKind.IntLit, lex_bytes_to_str(data, start, i), file, s_line, s_col)
+            tok.u64_val = val
+            tok.is_u64 = (val > max_i64_u)
+            if not tok.is_u64
+                tok.int_val = val as int
+            end
+            push(tokens, tok)
+            continue
+        end
+
+        # Decimal integer & float literals
+        if lex_is_digit(b)
+            start = i
+            s_line = line
+            s_col = col
+            is_flt = false
+
+            while i < n and lex_is_digit(data[i])
+                i += 1
+                col += 1
+            end
+
+            after_dot = (len(tokens) > 0 and tokens[len(tokens) - 1].kind == TokKind.Dot)
+            if not after_dot and i + 1 < n and data[i] == '.' and lex_is_digit(data[i + 1])
+                is_flt = true
+                i += 1
+                col += 1
+                while i < n and lex_is_digit(data[i])
+                    i += 1
+                    col += 1
+                end
+            end
+
+            if not after_dot and i < n and (data[i] == 'e' or data[i] == 'E')
+                is_flt = true
+                i += 1
+                col += 1
+                if i < n and (data[i] == '+' or data[i] == '-')
+                    i += 1
+                    col += 1
+                end
+                if i >= n or not lex_is_digit(data[i])
+                    diag_error(diag, file, line, col, "Malformed exponent in float literal")
+                    return LexResult(tokens, false)
+                end
+                while i < n and lex_is_digit(data[i])
+                    i += 1
+                    col += 1
+                end
+            end
+
+            if i < n and (lex_is_alpha(data[i]) or data[i] == '_')
+                diag_error(diag, file, s_line, s_col, "Invalid numeric literal")
+                return LexResult(tokens, false)
+            end
+            if not after_dot and i < n and data[i] == '.' and (i + 1 >= n or data[i + 1] != '.')
+                diag_error(diag, file, s_line, s_col, "Invalid '.' in numeric literal")
+                return LexResult(tokens, false)
+            end
+
+            lit_text = lex_bytes_to_str(data, start, i)
+            if is_flt
+                fv = 0.0
+                try
+                    fv = to_float(lit_text)
+                catch _err
+                    diag_error(diag, file, s_line, s_col, "Float literal out of range")
+                    return LexResult(tokens, false)
+                end
+                tok = tok_make(TokKind.FloatLit, lit_text, file, s_line, s_col)
+                tok.float_val = fv
+                push(tokens, tok)
+            else
+                uval: u64 = 0
+                j = start
+                while j < i
+                    d = (data[j] - '0') as u64
+                    if uval > (max_i64_u - d) / 10
+                        diag_error(diag, file, s_line, s_col, "Integer literal out of 64-bit signed range")
+                        return LexResult(tokens, false)
+                    end
+                    uval = uval * 10 + d
+                    j += 1
+                end
+                tok = tok_make(TokKind.IntLit, lit_text, file, s_line, s_col)
+                tok.int_val = uval as int
+                tok.u64_val = uval
+                tok.is_u64 = false
+                push(tokens, tok)
+            end
+            continue
+        end
+
+        # UTF-16 string literal u"..."
+        if b == 'u' and i + 1 < n and data[i + 1] == '"'
+            start = i
+            s_line = line
+            s_col = col
+            i += 2
+            col += 2
+            while i < n and data[i] != '"' and data[i] != '\n' and data[i] != '\r'
+                if data[i] == '\\'
+                    i += 1
+                    col += 1
+                    if i >= n or data[i] == '\n' or data[i] == '\r' -> break
+                end
+                i += 1
+                col += 1
+            end
+            if i >= n or data[i] != '"'
+                diag_error(diag, file, s_line, s_col, "Unterminated UTF-16 string literal")
+                return LexResult(tokens, false)
+            end
+            i += 1
+            col += 1
+            push(tokens, tok_make(TokKind.U16StrLit, lex_bytes_to_str(data, start, i), file, s_line, s_col))
+            continue
+        end
+
+        # Identifiers and keywords
+        if lex_is_ident_start(b)
+            start = i
+            s_line = line
+            s_col = col
+            while i < n and lex_is_ident_cont(data[i])
+                i += 1
+                col += 1
+            end
+            word = lex_bytes_to_str(data, start, i)
+            kw = lex_keyword_kind(word)
+            push(tokens, tok_make(kw, word, file, s_line, s_col))
+            continue
+        end
+
+        # Operators and punctuation
+        s_line = line
+        s_col = col
+        b1: u8 = 0
+        b2: u8 = 0
+        if i + 1 < n -> b1 = data[i + 1]
+        if i + 2 < n -> b2 = data[i + 2]
+
+        if b == '~'
+            push(tokens, tok_make(TokKind.Tilde, "~", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == ':'
+            push(tokens, tok_make(TokKind.Colon, ":", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == ';'
+            push(tokens, tok_make(TokKind.Semi, ";", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == ','
+            push(tokens, tok_make(TokKind.Comma, ",", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == '('
+            push(tokens, tok_make(TokKind.LParen, "(", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == ')'
+            push(tokens, tok_make(TokKind.RParen, ")", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == '['
+            push(tokens, tok_make(TokKind.LBracket, "[", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == ']'
+            push(tokens, tok_make(TokKind.RBracket, "]", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == '@'
+            push(tokens, tok_make(TokKind.At, "@", file, s_line, s_col))
+            i += 1
+            col += 1
+        else if b == '+'
+            if b1 == '='
+                push(tokens, tok_make(TokKind.PlusEq, "+=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Plus, "+", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '-'
+            if b1 == '>'
+                push(tokens, tok_make(TokKind.Arrow, "->", file, s_line, s_col))
+                i += 2
+                col += 2
+            else if b1 == '='
+                push(tokens, tok_make(TokKind.MinusEq, "-=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Minus, "-", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '*'
+            if b1 == '='
+                push(tokens, tok_make(TokKind.StarEq, "*=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Star, "*", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '/'
+            if b1 == '='
+                push(tokens, tok_make(TokKind.SlashEq, "/=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Slash, "/", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '%'
+            if b1 == '='
+                push(tokens, tok_make(TokKind.PercentEq, "%=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Percent, "%", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '^'
+            if b1 == '='
+                push(tokens, tok_make(TokKind.CaretEq, "^=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Caret, "^", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '='
+            if b1 == '='
+                push(tokens, tok_make(TokKind.EqEq, "==", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Eq, "=", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '!'
+            if b1 == '='
+                push(tokens, tok_make(TokKind.Neq, "!=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                diag_error(diag, file, line, col, "Unexpected character '!' (use 'not' for logical negation)")
+                return LexResult(tokens, false)
+            end
+        else if b == '<'
+            if b1 == '<' and b2 == '='
+                push(tokens, tok_make(TokKind.ShlEq, "<<=", file, s_line, s_col))
+                i += 3
+                col += 3
+            else if b1 == '<'
+                push(tokens, tok_make(TokKind.Shl, "<<", file, s_line, s_col))
+                i += 2
+                col += 2
+            else if b1 == '='
+                push(tokens, tok_make(TokKind.Le, "<=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Lt, "<", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '>'
+            if b1 == '>' and b2 == '='
+                push(tokens, tok_make(TokKind.ShrEq, ">>=", file, s_line, s_col))
+                i += 3
+                col += 3
+            else if b1 == '>'
+                push(tokens, tok_make(TokKind.Shr, ">>", file, s_line, s_col))
+                i += 2
+                col += 2
+            else if b1 == '='
+                push(tokens, tok_make(TokKind.Ge, ">=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Gt, ">", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '.'
+            if b1 == '.'
+                push(tokens, tok_make(TokKind.DotDot, "..", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Dot, ".", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '&'
+            if b1 == '&'
+                diag_error(diag, file, line, col, "Unexpected '&&' (use 'and' for logical AND)")
+                return LexResult(tokens, false)
+            end
+            if b1 == '='
+                push(tokens, tok_make(TokKind.AmpEq, "&=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Amp, "&", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '|'
+            if b1 == '|'
+                diag_error(diag, file, line, col, "Unexpected '||' (use 'or' for logical OR)")
+                return LexResult(tokens, false)
+            end
+            if b1 == '='
+                push(tokens, tok_make(TokKind.PipeEq, "|=", file, s_line, s_col))
+                i += 2
+                col += 2
+            else
+                push(tokens, tok_make(TokKind.Pipe, "|", file, s_line, s_col))
+                i += 1
+                col += 1
+            end
+        else if b == '{' or b == '}'
+            ch_s = chr(b as int)
+            diag_error(diag, file, line, col, "Unexpected '{ch_s}' (blocks end with 'end', braces are not used)")
+            return LexResult(tokens, false)
+        else
+            if lex_is_print(b)
+                ch_s = chr(b as int)
+                diag_error(diag, file, line, col, "Unexpected character '{ch_s}'")
+            else
+                hex_s = to_hex(b)
+                diag_error(diag, file, line, col, "Unexpected byte {hex_s}")
+            end
+            return LexResult(tokens, false)
+        end
+    end
+
+    push(tokens, tok_make(TokKind.Eof, "", file, line, col))
+    return LexResult(tokens, true)
+end
+
+fn lex_file_bytes(diag: DiagState, file: str, data: u8[]) -> LexResult
+    return lex_bytes_at(diag, file, data, 1, 1)
+end
+
+fn lex_source_at(diag: DiagState, file: str, src: str, start_line: int, start_col: int) -> LexResult
+    data = lex_str_to_bytes(src)
+    return lex_bytes_at(diag, file, data, start_line, start_col)
+end

@@ -1,0 +1,8 @@
+# Foolish OS Hello project config (builds bare-metal kernel.elf)
+name = "foolish_os_kernel"
+entry = "kernel.fooli"
+output = "build/kernel.elf"
+target = "elf-x64"
+cc = "clang"
+linker_script = "kernel.ld"
+freestanding = true

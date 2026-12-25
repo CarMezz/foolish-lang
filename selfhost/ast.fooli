@@ -1,0 +1,700 @@
+# selfhost/ast.fooli — AST and Type definitions for Foolish v2.4.0 self-hosted compiler
+
+import "lexer.fooli"
+
+enum TypeKind
+    TyNone
+    TyInt
+    TyI8
+    TyI16
+    TyI32
+    TyU8
+    TyU16
+    TyU32
+    TyU64
+    TyFloat
+    TyBool
+    TyStr
+    TyPtr
+    TyTPtr
+    TyFn
+    TyTuple
+    TyEnum
+    TyStruct
+    TyRawStruct
+    TyIface
+    TyList
+    TyFixedArr
+    TyMap
+    TyJson
+    TyThread
+    TyMutex
+end
+
+enum AbiKind
+    AbiDefault
+    AbiMs
+    AbiSysv
+end
+
+enum AsmOpKind
+    AsmOpOut
+    AsmOpInout
+    AsmOpIn
+end
+
+enum ExprKind
+    ExprInt
+    ExprFloat
+    ExprBool
+    ExprNull
+    ExprStr
+    ExprU16Str
+    ExprIdent
+    ExprUnary
+    ExprBinary
+    ExprCast
+    ExprSizeof
+    ExprCall
+    ExprCallExpr
+    ExprTuple
+    ExprList
+    ExprIndex
+    ExprField
+    ExprMethodCall
+    ExprIs
+    ExprZone
+    ExprLambda
+end
+
+enum StmtKind
+    StmtVarDecl
+    StmtAssign
+    StmtCompoundAssign
+    StmtLvalueAssign
+    StmtTupleUnpack
+    StmtShow
+    StmtAsk
+    StmtLabel
+    StmtGoto
+    StmtStop
+    StmtReturn
+    StmtBreak
+    StmtContinue
+    StmtIf
+    StmtMatch
+    StmtTry
+    StmtThrow
+    StmtDefer
+    StmtAsm
+    StmtAssert
+    StmtStaticAssert
+    StmtZone
+    StmtKeep
+    StmtRepeat
+    StmtFor
+    StmtWhile
+    StmtExpr
+end
+
+struct AttrInfo
+    abi: AbiKind
+    has_align: bool
+    align_val: u64
+    align_expr: ExprNode
+    section: str
+    export_name: str
+    noreturn: bool
+    is_used: bool
+    is_test: bool
+    file: str
+    line: int
+    col: int
+end
+
+struct TypeNode
+    kind: TypeKind
+    name: str
+    key_type: TypeNode
+    elem_type: TypeNode
+    arr_len: int
+    arr_len_expr: ExprNode
+    params: TypeNode[]
+    type_args: TypeNode[]
+    abi: AbiKind
+end
+
+struct StrPart
+    is_expr: bool
+    text: str
+    expr: ExprNode
+    line: int
+    col: int
+end
+
+struct Param
+    name: str
+    param_type: TypeNode
+    line: int
+    col: int
+end
+
+struct AsmOperand
+    kind: AsmOpKind
+    constraint: str
+    expr: ExprNode
+end
+
+struct ExprNode
+    kind: ExprKind
+    file: str
+    line: int
+    col: int
+
+    int_val: int
+    u64_val: u64
+    is_u64: bool
+    is_char: bool
+    float_val: float
+    bool_val: bool
+
+    str_parts: StrPart[]
+    has_interp: bool
+    u16_units: u16[]
+
+    ident: str
+    op: TokKind
+    left: ExprNode
+    right: ExprNode
+    target_type: TypeNode
+
+    call_name: str
+    type_args: TypeNode[]
+    args: ExprNode[]
+    items: ExprNode[]
+
+    body: StmtNode[]
+    lambda_params: Param[]
+    lambda_ret: TypeNode
+end
+
+struct IfBranch
+    cond: ExprNode
+    body: StmtNode[]
+    line: int
+    col: int
+end
+
+struct MatchCase
+    pattern: ExprNode
+    body: StmtNode[]
+    line: int
+    col: int
+end
+
+struct StmtNode
+    kind: StmtKind
+    file: str
+    line: int
+    col: int
+
+    name: str
+    ann_type: TypeNode
+    expr_a: ExprNode
+    expr_b: ExprNode
+    expr_c: ExprNode
+    op: TokKind
+
+    names: str[]
+    name_lines: int[]
+    name_cols: int[]
+
+    branches: IfBranch[]
+    cases: MatchCase[]
+    body_a: StmtNode[]
+    body_b: StmtNode[]
+    finally_body: StmtNode[]
+    has_catch: bool
+    has_finally: bool
+    has_else: bool
+    is_each: bool
+
+    err_var: str
+    err_line: int
+    err_col: int
+
+    idx_var: str
+    idx_line: int
+    idx_col: int
+    var_line: int
+    var_col: int
+
+    inner_stmt: StmtNode
+
+    asm_instr: str
+    asm_operands: AsmOperand[]
+    asm_clobbers: str[]
+    asm_extended: bool
+
+    msg_str: str
+    has_msg: bool
+end
+
+struct ImportDecl
+    path: str
+    file: str
+    line: int
+    col: int
+end
+
+struct TypeAliasDecl
+    name: str
+    target: TypeNode
+    file: str
+    line: int
+    col: int
+end
+
+struct ConstDecl
+    name: str
+    ann_type: TypeNode
+    val_expr: ExprNode
+    file: str
+    line: int
+    col: int
+end
+
+struct GlobalDecl
+    name: str
+    ann_type: TypeNode
+    init_expr: ExprNode
+    attrs: AttrInfo
+    file: str
+    line: int
+    col: int
+end
+
+struct ExternDecl
+    name: str
+    header: str
+    params: Param[]
+    ret_type: TypeNode
+    attrs: AttrInfo
+    file: str
+    line: int
+    col: int
+end
+
+struct EnumVariant
+    name: str
+    line: int
+    col: int
+end
+
+struct EnumDecl
+    name: str
+    variants: EnumVariant[]
+    file: str
+    line: int
+    col: int
+end
+
+struct FieldDecl
+    name: str
+    field_type: TypeNode
+    is_weak: bool
+    line: int
+    col: int
+end
+
+struct StaticAssertDecl
+    cond: ExprNode
+    msg: str
+    has_msg: bool
+    file: str
+    line: int
+    col: int
+end
+
+struct FuncDecl
+    name: str
+    type_params: str[]
+    params: Param[]
+    ret_type: TypeNode
+    body: StmtNode[]
+    attrs: AttrInfo
+    file: str
+    line: int
+    col: int
+    is_internal: bool
+end
+
+struct InterfaceDecl
+    name: str
+    methods: FuncDecl[]
+    file: str
+    line: int
+    col: int
+end
+
+struct StructDecl
+    name: str
+    base_name: str
+    ifaces: str[]
+    is_raw: bool
+    is_packed: bool
+    is_union: bool
+    type_params: str[]
+    gen_template_name: str
+    gen_type_args: TypeNode[]
+    fields: FieldDecl[]
+    methods: FuncDecl[]
+    static_asserts: StaticAssertDecl[]
+    attrs: AttrInfo
+    file: str
+    line: int
+    col: int
+end
+
+struct Program
+    imports: ImportDecl[]
+    aliases: TypeAliasDecl[]
+    consts: ConstDecl[]
+    globals: GlobalDecl[]
+    externs: ExternDecl[]
+    enums: EnumDecl[]
+    ifaces: InterfaceDecl[]
+    structs: StructDecl[]
+    funcs: FuncDecl[]
+    static_asserts: StaticAssertDecl[]
+    init_stmts: StmtNode[]
+    top_stmts: StmtNode[]
+end
+
+# ---- Constructors ----
+
+fn ast_new_attrs() -> AttrInfo
+    return AttrInfo(AbiKind.AbiDefault, false, 0, null, "", "", false, false, false, "", 0, 0)
+end
+
+fn ast_new_type(kind: TypeKind) -> TypeNode
+    empty_params: TypeNode[] = []
+    empty_targs: TypeNode[] = []
+    return TypeNode(kind, "", null, null, 0, null, empty_params, empty_targs, AbiKind.AbiDefault)
+end
+
+fn ast_new_type_named(kind: TypeKind, name: str) -> TypeNode
+    t = ast_new_type(kind)
+    t.name = name
+    return t
+end
+
+fn ast_new_type_tptr(elem: TypeNode) -> TypeNode
+    t = ast_new_type(TypeKind.TyTPtr)
+    t.elem_type = elem
+    return t
+end
+
+fn ast_new_type_list(elem: TypeNode) -> TypeNode
+    t = ast_new_type(TypeKind.TyList)
+    t.elem_type = elem
+    return t
+end
+
+fn ast_new_type_fixed_arr(elem: TypeNode, len_expr: ExprNode) -> TypeNode
+    t = ast_new_type(TypeKind.TyFixedArr)
+    t.elem_type = elem
+    t.arr_len_expr = len_expr
+    return t
+end
+
+fn ast_new_type_map(kt: TypeNode, vt: TypeNode) -> TypeNode
+    t = ast_new_type(TypeKind.TyMap)
+    t.key_type = kt
+    t.elem_type = vt
+    return t
+end
+
+fn ast_new_type_fn(params: TypeNode[], ret_t: TypeNode, abi: AbiKind) -> TypeNode
+    t = ast_new_type(TypeKind.TyFn)
+    t.params = params
+    t.elem_type = ret_t
+    t.abi = abi
+    return t
+end
+
+fn ast_new_type_tuple(elems: TypeNode[]) -> TypeNode
+    t = ast_new_type(TypeKind.TyTuple)
+    t.params = elems
+    return t
+end
+
+fn ast_new_expr(kind: ExprKind, file: str, line: int, col: int) -> ExprNode
+    parts: StrPart[] = []
+    u16s: u16[] = []
+    targs: TypeNode[] = []
+    args: ExprNode[] = []
+    items: ExprNode[] = []
+    body: StmtNode[] = []
+    lparams: Param[] = []
+    return ExprNode(kind, file, line, col, 0, 0, false, false, 0.0, false, parts, false, u16s, "", TokKind.Eof, null, null, null, "", targs, args, items, body, lparams, null)
+end
+
+fn ast_new_stmt(kind: StmtKind, file: str, line: int, col: int) -> StmtNode
+    names: str[] = []
+    nlines: int[] = []
+    ncols: int[] = []
+    branches: IfBranch[] = []
+    cases: MatchCase[] = []
+    ba: StmtNode[] = []
+    bb: StmtNode[] = []
+    fb: StmtNode[] = []
+    ops: AsmOperand[] = []
+    clobs: str[] = []
+    return StmtNode(kind, file, line, col, "", null, null, null, null, TokKind.Eof, names, nlines, ncols, branches, cases, ba, bb, fb, false, false, false, false, "", 0, 0, "", 0, 0, 0, 0, null, "", ops, clobs, false, "", false)
+end
+
+fn ast_new_program() -> Program
+    imps: ImportDecl[] = []
+    aliases: TypeAliasDecl[] = []
+    consts: ConstDecl[] = []
+    globals: GlobalDecl[] = []
+    exts: ExternDecl[] = []
+    enums: EnumDecl[] = []
+    ifaces: InterfaceDecl[] = []
+    structs: StructDecl[] = []
+    funcs: FuncDecl[] = []
+    sas: StaticAssertDecl[] = []
+    inits: StmtNode[] = []
+    tops: StmtNode[] = []
+    return Program(imps, aliases, consts, globals, exts, enums, ifaces, structs, funcs, sas, inits, tops)
+end
+
+fn ast_decl_count(prog: Program) -> int
+    return len(prog.aliases) + len(prog.consts) + len(prog.globals) + len(prog.externs) + len(prog.enums) + len(prog.ifaces) + len(prog.structs) + len(prog.funcs) + len(prog.static_asserts)
+end
+
+# ---- Deep Clone Helpers (for generic monomorphization and lambdas) ----
+
+fn ast_clone_type(t: TypeNode) -> TypeNode
+    if t == null -> return null
+    c = ast_new_type(t.kind)
+    c.name = t.name
+    c.key_type = ast_clone_type(t.key_type)
+    c.elem_type = ast_clone_type(t.elem_type)
+    c.arr_len = t.arr_len
+    c.arr_len_expr = ast_clone_expr(t.arr_len_expr)
+    c.abi = t.abi
+    i = 0
+    while i < len(t.params)
+        push(c.params, ast_clone_type(t.params[i]))
+        i += 1
+    end
+    i = 0
+    while i < len(t.type_args)
+        push(c.type_args, ast_clone_type(t.type_args[i]))
+        i += 1
+    end
+    return c
+end
+
+fn ast_clone_attrs(a: AttrInfo) -> AttrInfo
+    if a == null -> return ast_new_attrs()
+    return AttrInfo(a.abi, a.has_align, a.align_val, ast_clone_expr(a.align_expr), a.section, a.export_name, a.noreturn, a.is_used, a.is_test, a.file, a.line, a.col)
+end
+
+fn ast_clone_expr(e: ExprNode) -> ExprNode
+    if e == null -> return null
+    c = ast_new_expr(e.kind, e.file, e.line, e.col)
+    c.int_val = e.int_val
+    c.u64_val = e.u64_val
+    c.is_u64 = e.is_u64
+    c.is_char = e.is_char
+    c.float_val = e.float_val
+    c.bool_val = e.bool_val
+    c.has_interp = e.has_interp
+    i = 0
+    while i < len(e.str_parts)
+        sp = e.str_parts[i]
+        push(c.str_parts, StrPart(sp.is_expr, sp.text, ast_clone_expr(sp.expr), sp.line, sp.col))
+        i += 1
+    end
+    i = 0
+    while i < len(e.u16_units)
+        push(c.u16_units, e.u16_units[i])
+        i += 1
+    end
+    c.ident = e.ident
+    c.op = e.op
+    c.left = ast_clone_expr(e.left)
+    c.right = ast_clone_expr(e.right)
+    c.target_type = ast_clone_type(e.target_type)
+    c.call_name = e.call_name
+    i = 0
+    while i < len(e.type_args)
+        push(c.type_args, ast_clone_type(e.type_args[i]))
+        i += 1
+    end
+    i = 0
+    while i < len(e.args)
+        push(c.args, ast_clone_expr(e.args[i]))
+        i += 1
+    end
+    i = 0
+    while i < len(e.items)
+        push(c.items, ast_clone_expr(e.items[i]))
+        i += 1
+    end
+    i = 0
+    while i < len(e.body)
+        push(c.body, ast_clone_stmt(e.body[i]))
+        i += 1
+    end
+    i = 0
+    while i < len(e.lambda_params)
+        pr = e.lambda_params[i]
+        push(c.lambda_params, Param(pr.name, ast_clone_type(pr.param_type), pr.line, pr.col))
+        i += 1
+    end
+    c.lambda_ret = ast_clone_type(e.lambda_ret)
+    return c
+end
+
+fn ast_clone_stmt_list(src: StmtNode[]) -> StmtNode[]
+    out: StmtNode[] = []
+    i = 0
+    while i < len(src)
+        push(out, ast_clone_stmt(src[i]))
+        i += 1
+    end
+    return out
+end
+
+fn ast_clone_stmt(s: StmtNode) -> StmtNode
+    if s == null -> return null
+    c = ast_new_stmt(s.kind, s.file, s.line, s.col)
+    c.name = s.name
+    c.ann_type = ast_clone_type(s.ann_type)
+    c.expr_a = ast_clone_expr(s.expr_a)
+    c.expr_b = ast_clone_expr(s.expr_b)
+    c.expr_c = ast_clone_expr(s.expr_c)
+    c.op = s.op
+    i = 0
+    while i < len(s.names)
+        push(c.names, s.names[i])
+        i += 1
+    end
+    i = 0
+    while i < len(s.name_lines)
+        push(c.name_lines, s.name_lines[i])
+        i += 1
+    end
+    i = 0
+    while i < len(s.name_cols)
+        push(c.name_cols, s.name_cols[i])
+        i += 1
+    end
+    i = 0
+    while i < len(s.branches)
+        br = s.branches[i]
+        push(c.branches, IfBranch(ast_clone_expr(br.cond), ast_clone_stmt_list(br.body), br.line, br.col))
+        i += 1
+    end
+    i = 0
+    while i < len(s.cases)
+        mc = s.cases[i]
+        push(c.cases, MatchCase(ast_clone_expr(mc.pattern), ast_clone_stmt_list(mc.body), mc.line, mc.col))
+        i += 1
+    end
+    c.body_a = ast_clone_stmt_list(s.body_a)
+    c.body_b = ast_clone_stmt_list(s.body_b)
+    c.finally_body = ast_clone_stmt_list(s.finally_body)
+    c.has_catch = s.has_catch
+    c.has_finally = s.has_finally
+    c.has_else = s.has_else
+    c.is_each = s.is_each
+    c.err_var = s.err_var
+    c.err_line = s.err_line
+    c.err_col = s.err_col
+    c.idx_var = s.idx_var
+    c.idx_line = s.idx_line
+    c.idx_col = s.idx_col
+    c.var_line = s.var_line
+    c.var_col = s.var_col
+    c.inner_stmt = ast_clone_stmt(s.inner_stmt)
+    c.asm_instr = s.asm_instr
+    i = 0
+    while i < len(s.asm_operands)
+        ao = s.asm_operands[i]
+        push(c.asm_operands, AsmOperand(ao.kind, ao.constraint, ast_clone_expr(ao.expr)))
+        i += 1
+    end
+    i = 0
+    while i < len(s.asm_clobbers)
+        push(c.asm_clobbers, s.asm_clobbers[i])
+        i += 1
+    end
+    c.asm_extended = s.asm_extended
+    c.msg_str = s.msg_str
+    c.has_msg = s.has_msg
+    return c
+end
+
+fn ast_clone_func(fn_d: FuncDecl) -> FuncDecl
+    tps: str[] = []
+    i = 0
+    while i < len(fn_d.type_params)
+        push(tps, fn_d.type_params[i])
+        i += 1
+    end
+    ps: Param[] = []
+    i = 0
+    while i < len(fn_d.params)
+        pr = fn_d.params[i]
+        push(ps, Param(pr.name, ast_clone_type(pr.param_type), pr.line, pr.col))
+        i += 1
+    end
+    return FuncDecl(fn_d.name, tps, ps, ast_clone_type(fn_d.ret_type), ast_clone_stmt_list(fn_d.body), ast_clone_attrs(fn_d.attrs), fn_d.file, fn_d.line, fn_d.col, fn_d.is_internal)
+end
+
+fn ast_clone_struct(st: StructDecl) -> StructDecl
+    tps: str[] = []
+    i = 0
+    while i < len(st.type_params)
+        push(tps, st.type_params[i])
+        i += 1
+    end
+    gtas: TypeNode[] = []
+    i = 0
+    while i < len(st.gen_type_args)
+        push(gtas, ast_clone_type(st.gen_type_args[i]))
+        i += 1
+    end
+    fs: FieldDecl[] = []
+    i = 0
+    while i < len(st.fields)
+        fd = st.fields[i]
+        push(fs, FieldDecl(fd.name, ast_clone_type(fd.field_type), fd.is_weak, fd.line, fd.col))
+        i += 1
+    end
+    ms: FuncDecl[] = []
+    i = 0
+    while i < len(st.methods)
+        push(ms, ast_clone_func(st.methods[i]))
+        i += 1
+    end
+    sas: StaticAssertDecl[] = []
+    i = 0
+    while i < len(st.static_asserts)
+        sa = st.static_asserts[i]
+        push(sas, StaticAssertDecl(ast_clone_expr(sa.cond), sa.msg, sa.has_msg, sa.file, sa.line, sa.col))
+        i += 1
+    end
+    ifas: str[] = []
+    i = 0
+    while i < len(st.ifaces)
+        push(ifas, st.ifaces[i])
+        i += 1
+    end
+    return StructDecl(st.name, st.base_name, ifas, st.is_raw, st.is_packed, st.is_union, tps, st.gen_template_name, gtas, fs, ms, sas, ast_clone_attrs(st.attrs), st.file, st.line, st.col)
+end

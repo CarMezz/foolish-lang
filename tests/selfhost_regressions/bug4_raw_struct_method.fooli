@@ -1,0 +1,32 @@
+# Regression test #4: raw struct and raw union methods use self->
+
+raw struct R
+    n: int
+    fn bump()
+        self.n += 1
+    end
+    fn get() -> int
+        return self.n
+    end
+end
+
+raw union U
+    a: i32
+    b: u32
+    fn set_a(v: i32)
+        self.a = v
+    end
+    fn get_b() -> u32
+        return self.b
+    end
+end
+
+r: R
+r.bump()
+r.bump()
+show r.n
+show r.get()
+
+u: U
+u.set_a(42)
+show u.get_b()

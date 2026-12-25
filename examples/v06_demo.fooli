@@ -1,0 +1,184 @@
+# Foolish v0.6 comprehensive demo
+
+type Byte = u8
+type IntPair = (int, int)
+type BinOp = fn(int, int) -> int
+type TickCb = fn(int)
+type BytePtr = *Byte
+
+packed raw struct VgaCell
+    ch: Byte
+    attr: Byte
+
+    fn bump_attr(d: Byte)
+        self.attr += d
+    end
+end
+
+raw struct Device
+    id: int
+    on_tick: TickCb
+end
+
+global tick_total: int = 0
+
+fn add_op(a: int, b: int) -> int = a + b
+fn mul_op(a: int, b: int) -> int = a * b
+
+fn record_tick(n: int)
+    tick_total += n
+end
+
+global g_op: BinOp = add_op
+
+fn apply(a: int, b: int, op: BinOp) -> int
+    return op(a, b)
+end
+
+fn divmod(a: int, b: int) -> IntPair
+    return (a / b, a % b)
+end
+
+# 1. Type aliases & typed pointers (*T)
+b: Byte = 10
+pb: BytePtr = addr_of(b)
+*pb = 42
+*pb += 8
+ppb: *BytePtr = addr_of(pb)
+assert **ppb == 50, "double pointer deref"
+
+# Implicit *T -> ptr compatibility and explicit casts
+raw_p: ptr = pb
+back_p: *Byte = raw_p as *Byte
+addr_u64: u64 = back_p as u64
+round_p: *Byte = addr_u64 as *Byte
+as_i8: *i8 = round_p as *i8
+assert *round_p == 50 and (*as_i8 as int) == 50
+
+# Pointer indexing (sizeof(T) stride) and auto-deref on *VgaCell
+cells: [VgaCell; 3]
+pc: *VgaCell = addr_of(cells)
+pc[0] = VgaCell('F', 0x0A)
+pc[1] = VgaCell('L', 0x0B)
+pc[2].ch = '!'
+pc[2].attr = 0x0C
+pc[1].bump_attr(1)
+p1: *VgaCell = addr_of(cells[1])
+p1.bump_attr(2)
+assert pc.ch == 'F' and p1.ch == 'L' and p1.attr == 0x0E and pc[2].ch == '!'
+show "ptr: b={*pb} c0={pc.ch} c1={p1.ch}:{to_hex(p1.attr)} c2={pc[2].ch}"
+
+# Null pointer deref/index/field caught in try/catch
+null_p: *Byte = null
+null_c: *VgaCell = null
+caught_np = 0
+try
+    v = *null_p
+    show v
+catch err
+    if contains(err, "null") -> caught_np += 1
+end
+try
+    v = null_p[2]
+    show v
+catch err
+    if contains(err, "null") -> caught_np += 1
+end
+try
+    v = null_c.ch
+    show v
+catch err
+    if contains(err, "null") -> caught_np += 1
+end
+assert caught_np == 3
+show "null_ptr_caught={caught_np}"
+
+# 2. First-class functions / function pointers
+ops_list: BinOp[] = [add_op, mul_op]
+ops_arr: [BinOp; 2] = [mul_op, add_op]
+dev = Device(1, record_tick)
+dev.on_tick(7)
+r_apply = apply(6, 7, mul_op)
+r_glob = g_op(10, 5)
+r_list = ops_list[0](3, 4)
+r_arr = ops_arr[0](3, 4)
+assert r_apply == 42 and r_glob == 15 and r_list == 7 and r_arr == 12 and tick_total == 7
+
+null_cb: BinOp = null
+caught_fn = false
+try
+    z = null_cb(1, 2)
+    show z
+catch err
+    caught_fn = contains(err, "null function")
+end
+assert caught_fn
+show "fn: apply={r_apply} glob={r_glob} list={r_list} arr={r_arr} tick={tick_total} null_cb={caught_fn}"
+
+# 3. Tuples and multiple return
+paren_calc = (2 + 3) * 4
+assert paren_calc == 20
+pair = divmod(17, 5)
+assert pair.0 == 3 and pair.1 == 2
+q, r = divmod(23, 4)
+assert q == 5 and r == 3
+q = 0
+q, rem = divmod(29, 6)
+_, only_r = divmod(19, 7)
+nested = (10, (20, 30))
+assert q == 4 and rem == 5 and only_r == 5 and nested.1.0 == 20 and nested.1.1 == 30
+show "tup: pair=({pair.0},{pair.1}) q={q} rem={rem} only_r={only_r} n={nested.1.0}"
+
+# 4. Indexed for loops on list and fixed array
+words = ["go", "zig", "fl"]
+joined_idx: str[] = []
+for i, w in words
+    push(joined_idx, "{i}:{w}")
+end
+sum_cells = 0
+for i, c in cells
+    sum_cells += i + (c.ch as int)
+end
+show "for_idx: {join(joined_idx, ",")} sum_cells={sum_cells}"
+
+# 5. assert caught in try/catch
+caught_assert = false
+try
+    assert 2 + 2 == 5, "math broke"
+catch err
+    caught_assert = contains(err, "assertion failed") and contains(err, "math broke")
+end
+assert caught_assert
+show "assert_caught={caught_assert}"
+
+# 6. New stdlib: sort, reverse, slice, upper, lower, append_file
+nums = [5, -1, 9, 2, 2]
+sort(nums)
+assert nums[0] == -1 and nums[4] == 9
+reverse(nums)
+assert nums[0] == 9 and nums[4] == -1
+sl1 = slice(nums, 1, 4)
+sl2 = slice(nums, -2, 100)
+sl3 = slice(nums, 3, 1)
+assert len(sl1) == 3 and sl1[0] == 5 and sl1[2] == 2 and len(sl2) == 2 and len(sl3) == 0
+
+flts = [3.5, 1.25, 2.0]
+sort(flts)
+assert flts[0] == 1.25 and flts[2] == 3.5
+
+strs = ["pear", "apple", "cherry"]
+sort(strs)
+reverse(strs)
+assert strs[0] == "pear" and strs[2] == "apple"
+
+show "stdlib: nums={nums[0]},{nums[4]} sl1={sl1[0]},{sl1[2]} strs={join(strs, "/")}"
+show "case: upper={upper("Foolish v0.6!")} lower={lower("FOOLISH V0.6!")}"
+
+tmp_log = "v06_append_test.tmp"
+w_ok = write_file(tmp_log, "line1\n")
+a_ok = append_file(tmp_log, "line2\n")
+content = read_file(tmp_log)
+rm_ok = remove_file(tmp_log)
+assert w_ok and a_ok and rm_ok and content == "line1\nline2\n"
+show "append_ok={a_ok} rm_ok={rm_ok}"
+show "v06_demo complete!"

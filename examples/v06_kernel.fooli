@@ -1,0 +1,64 @@
+# Foolish v0.6 freestanding kernel module: IRQ table, typed pointers, tuples, indexed for
+
+type IrqHandler = fn(u8)
+type VgaPtr = *VgaCell
+
+packed raw struct VgaCell
+    ch: u8
+    attr: u8
+
+    fn set_char(ch: u8, attr: u8)
+        self.ch = ch
+        self.attr = attr
+    end
+end
+
+global irq_table: [IrqHandler; 4]
+global vga_cells: [VgaCell; 8]
+global last_irq: u8 = 0
+global irq_hits: u32 = 0
+
+fn irq_timer(code: u8)
+    last_irq = code
+    irq_hits += 1
+end
+
+fn irq_kbd(code: u8)
+    last_irq = code ^ 0x80
+    irq_hits += 1
+end
+
+fn split_cell(c: VgaCell) -> (u8, u8)
+    return (c.ch, c.attr)
+end
+
+fn kernel_init_v06()
+    irq_table[0] = irq_timer
+    irq_table[1] = irq_kbd
+
+    p: VgaPtr = addr_of(vga_cells)
+    for i, _ in vga_cells
+        p[i].set_char(' ', 0x0F)
+    end
+    p[0].ch = 'O'
+    p[1].ch = 'S'
+    (*p).attr = 0x0A
+
+    ch, attr = split_cell(p[0])
+    assert ch == 'O' and attr == 0x0A
+end
+
+fn kernel_dispatch_irq(slot: u8, code: u8) -> (u8, u32)
+    idx = slot & 3
+    cb: IrqHandler = irq_table[idx]
+    if cb != null -> cb(code)
+    return (last_irq, irq_hits)
+end
+
+fn kernel_checksum() -> u16
+    sum: u16 = 0
+    for i, c in vga_cells
+        sum += ((i as u16) + (c.ch as u16))
+    end
+    return sum
+end

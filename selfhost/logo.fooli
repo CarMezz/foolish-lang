@@ -1,0 +1,160 @@
+# selfhost/logo.fooli — Official Foolish vector logo renderer (exact polygons from assets/logo.svg)
+# Colors: Coral pentagon #CF6666 (207, 102, 102), Teal silhouette #66CBCF (102, 203, 207)
+
+fn logo_pip(px: int, py: int, xs: int[], ys: int[]) -> bool
+    inside = false
+    n = len(xs)
+    j = n - 1
+    i = 0
+    while i < n
+        xi = xs[i]
+        yi = ys[i]
+        xj = xs[j]
+        yj = ys[j]
+        cond_y = ((yi > py) != (yj > py))
+        if cond_y
+            # Integer exact cross check avoiding division precision loss
+            dy = yj - yi
+            lhs = (px - xi) * dy
+            rhs = (xj - xi) * (py - yi)
+            if dy > 0
+                if lhs < rhs -> inside = not inside
+            else
+                if lhs > rhs -> inside = not inside
+            end
+        end
+        j = i
+        i += 1
+    end
+    return inside
+end
+
+fn logo_sample_svg(px: int, py: int) -> int
+    # Exact scaled (x100) coordinates from assets/logo.svg
+    pent_x: int[] = [80087, 196921, 196921, 80087, 7879]
+    pent_y: int[] = [3015, 40976, 163824, 201785, 102400]
+
+    head_x: int[] = [46779, 53752, 45047, 59695, 80143, 69724, 72563, 103137, 113001, 136714, 121026, 76365, 53700, 7879]
+    head_y: int[] = [48859, 50528, 86842, 44309, 73176, 54350, 55029, 77213, 116774, 143048, 155428, 146830, 165468, 102400]
+
+    tri_x: int[] = [76540, 85483, 90721]
+    tri_y: int[] = [55291, 48697, 65580]
+
+    if logo_pip(px, py, head_x, head_y) or logo_pip(px, py, tri_x, tri_y)
+        return 2
+    end
+    if logo_pip(px, py, pent_x, pent_y)
+        return 1
+    end
+    return 0
+end
+
+fn logo_ansi_fg(c: int) -> str
+    esc = chr(27)
+    if c == 1 -> return "{esc}[38;2;207;102;102m"
+    if c == 2 -> return "{esc}[38;2;102;203;207m"
+    return ""
+end
+
+fn logo_ansi_bg(c: int) -> str
+    esc = chr(27)
+    if c == 1 -> return "{esc}[48;2;207;102;102m"
+    if c == 2 -> return "{esc}[48;2;102;203;207m"
+    return ""
+end
+
+fn logo_info_line(row: int, use_color: bool) -> str
+    esc = chr(27)
+    rst = ""
+    c_coral = ""
+    c_teal = ""
+    c_dim = ""
+    c_bold = ""
+    if use_color
+        rst = "{esc}[0m"
+        c_coral = "{esc}[1;38;2;207;102;102m"
+        c_teal = "{esc}[38;2;102;203;207m"
+        c_dim = "{esc}[2m"
+        c_bold = "{esc}[1m"
+    end
+    if row == 4 -> return "{c_coral}Foolish 2.4.0{rst} {c_dim}(self-hosted){rst}"
+    if row == 5 -> return "{c_dim}---------------------------{rst}"
+    if row == 6 -> return "{c_teal}Backend:{rst} ISO C99 (-O2)"
+    if row == 7 -> return "{c_teal}Memory:{rst} FTM (ARC + Bacon-Rajan + Zones)"
+    if row == 8 -> return "{c_teal}Targets:{rst} native, uefi-x64, elf-x64 {c_bold}(0 libc){rst}"
+    return ""
+end
+
+fn print_foolish_info(ascii_only: bool)
+    no_color_env = env("NO_COLOR")
+    use_color = (not ascii_only) and (len(no_color_env) == 0)
+    esc = chr(27)
+    rst = "{esc}[0m"
+    u_upper = chr(226) + chr(150) + chr(128) # U+2580 '▀'
+    u_lower = chr(226) + chr(150) + chr(132) # U+2584 '▄'
+    u_full  = chr(226) + chr(150) + chr(136) # U+2588 '█'
+
+    # 26 columns x 26 vertical samples => 26 chars wide x 13 lines tall
+    grid_w = 26
+    grid_h = 26
+    # Centered square bounding box of the SVG artwork (minx=78.79, maxx=1969.21, miny=30.15, maxy=2017.85)
+    span = 198770
+    x0 = 3015
+    y0 = 3015
+
+    row = 0
+    while row < 13
+        y_top = row * 2
+        y_bot = y_top + 1
+        py_top = y0 + ((y_top * 2 + 1) * span) / (grid_h * 2)
+        py_bot = y0 + ((y_bot * 2 + 1) * span) / (grid_h * 2)
+        parts: str[] = []
+        col = 0
+        while col < grid_w
+            px = x0 + ((col * 2 + 1) * span) / (grid_w * 2)
+            t = logo_sample_svg(px, py_top)
+            b = logo_sample_svg(px, py_bot)
+            if use_color
+                if t == 0 and b == 0
+                    push(parts, " ")
+                else if t == b
+                    push(parts, logo_ansi_fg(t))
+                    push(parts, u_full)
+                    push(parts, rst)
+                else if b == 0
+                    push(parts, logo_ansi_fg(t))
+                    push(parts, u_upper)
+                    push(parts, rst)
+                else if t == 0
+                    push(parts, logo_ansi_fg(b))
+                    push(parts, u_lower)
+                    push(parts, rst)
+                else
+                    push(parts, logo_ansi_fg(t))
+                    push(parts, logo_ansi_bg(b))
+                    push(parts, u_upper)
+                    push(parts, rst)
+                end
+            else
+                # Crisp ASCII without ANSI escapes (same 26-char width)
+                if t == 2 and b == 2
+                    push(parts, "#")
+                else if t == 2 or b == 2
+                    push(parts, "+")
+                else if t == 1 or b == 1
+                    push(parts, ":")
+                else
+                    push(parts, " ")
+                end
+            end
+            col += 1
+        end
+        info = logo_info_line(row, use_color)
+        if len(info) > 0
+            push(parts, "  ")
+            push(parts, info)
+        end
+        show join(parts, "")
+        row += 1
+    end
+end

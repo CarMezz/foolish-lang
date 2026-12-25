@@ -1,0 +1,1249 @@
+# selfhost/main.fooli — CLI driver for Foolish v2.4.0 self-hosted compiler
+
+import "lexer.fooli"
+import "ast.fooli"
+import "parser.fooli"
+import "codegen.fooli"
+import "ir.fooli"
+import "native_rt.fooli"
+import "x86_64.fooli"
+import "elf64.fooli"
+import "pe64.fooli"
+import "toml.fooli"
+import "logo.fooli"
+
+const SELFHOST_VERSION = "2.4.0"
+
+extern "stdlib.h" fn exit(code: i32)
+
+struct BuildOpts
+    input: str
+    out_path: str
+    target: str
+    cc: str
+    linker_script: str
+    emit_c: bool
+    emit_ir: bool
+    native_backend: bool
+    no_opt: bool
+    freestanding: bool
+    compile_only: bool
+    deny_warnings: bool
+    no_warnings: bool
+    libs: str[]
+    cflags: str[]
+    ldflags: str[]
+end
+
+fn bo_new() -> BuildOpts
+    return BuildOpts("", "", "", "", "", false, false, false, false, false, false, false, false, [], [], [])
+end
+
+fn print_usage()
+    diag_eprintln("Foolish compiler v{SELFHOST_VERSION} (self-hosted)")
+    diag_eprintln("Usage:")
+    diag_eprintln("  foolish --version | -V")
+    diag_eprintln("  foolish info [--ascii | --no-color]")
+    diag_eprintln("  foolish build [file.fooli] [-o out] [--emit-c | --emit-ir] [--native | --backend <c|native>] [--no-opt | -O0]")
+    diag_eprintln("                [--freestanding] [-c] [--cc <compiler>] [--target <uefi-x64|win-x64|elf-x64|triple>]")
+    diag_eprintln("                [--linker-script <file.ld>] [--cflag <f>...] [--ldflag <f>...] [-l<lib>...]")
+    diag_eprintln("                [--deny-warnings] [--no-warnings]")
+    diag_eprintln("  foolish check [file.fooli] [--native | --backend <c|native>] [--no-opt | -O0] [--freestanding]")
+    diag_eprintln("                [--target <uefi-x64|win-x64|elf-x64|triple>] [--deny-warnings] [--no-warnings]")
+    diag_eprintln("  foolish run [--native | --backend <c|native>] [--no-opt | -O0] [--deny-warnings] [--no-warnings] [file.fooli | --] [args...]")
+    diag_eprintln("  foolish test [file.fooli | dir] [--deny-warnings] [--no-warnings]")
+end
+
+fn print_diag_err(diag: DiagState)
+    if diag != null and len(diag.error_msg) > 0
+        diag_eprintln(diag.error_msg)
+    end
+end
+
+fn is_win_host() -> bool
+    return env("OS") == "Windows_NT"
+end
+
+fn sh_quote(arg: str) -> str
+    if is_win_host()
+        out: str[] = []
+        push(out, "\"")
+        slen = len(arg)
+        i = 0
+        while i < slen
+            ch = substr(arg, i, 1)
+            if ch == "\""
+                push(out, "\\\"")
+            else
+                push(out, ch)
+            end
+            i += 1
+        end
+        push(out, "\"")
+        return join(out, "")
+    end
+    out: str[] = []
+    push(out, "'")
+    slen = len(arg)
+    i = 0
+    while i < slen
+        ch = substr(arg, i, 1)
+        if ch == "'"
+            push(out, "'\\''")
+        else
+            push(out, ch)
+        end
+        i += 1
+    end
+    push(out, "'")
+    return join(out, "")
+end
+
+fn exec_cmd(cmd: str) -> int
+    if is_win_host() -> return exec("\"{cmd}\"")
+    return exec(cmd)
+end
+
+fn cmd_exists(tool: str) -> bool
+    if is_win_host()
+        qt = sh_quote(tool)
+        return exec("where {qt} >nul 2>&1") == 0
+    end
+    return exec("command -v {tool} >/dev/null 2>&1") == 0
+end
+
+fn classify_target(target: str) -> TargetKind
+    if len(target) == 0 -> return TargetKind.TargetNative
+    if target == "uefi-x64" -> return TargetKind.TargetUefiX64
+    if target == "elf-x64" -> return TargetKind.TargetElfX64
+    return TargetKind.TargetCustom
+end
+
+fn find_c_compiler() -> str
+    if cmd_exists("gcc") -> return "gcc"
+    if cmd_exists("clang") -> return "clang"
+    return ""
+end
+
+fn make_temp_path(suffix: str) -> str
+    candidates: str[] = []
+    td = env("TMPDIR")
+    if len(td) > 0 -> push(candidates, td)
+    td = env("TEMP")
+    if len(td) > 0 -> push(candidates, td)
+    td = env("TMP")
+    if len(td) > 0 -> push(candidates, td)
+    push(candidates, "/tmp")
+    push(candidates, ".")
+
+    ts = time_ms()
+    i = 0
+    while i < len(candidates)
+        dir = candidates[i]
+        dlen = len(dir)
+        sep = "/"
+        if substr(dir, dlen - 1, 1) == "/" or substr(dir, dlen - 1, 1) == "\\"
+            sep = ""
+        end
+        attempt = 0
+        while attempt < 64
+            p = "{dir}{sep}foolish_sh_{ts}_{attempt}{suffix}"
+            if not file_exists(p)
+                if write_file(p, "")
+                    return p
+                end
+                break
+            end
+            attempt += 1
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn cc_probe_contains(cc: str, flag: str, needle1: str, needle2: str) -> bool
+    tmp = make_temp_path(".probe")
+    if len(tmp) == 0 -> return false
+    qcc = sh_quote(cc)
+    qtmp = sh_quote(tmp)
+    cmd = "{qcc} {flag} >{qtmp} 2>&1"
+    _ = exec_cmd(cmd)
+    matched = false
+    try
+        txt = read_file(tmp)
+        if contains(txt, needle1) or contains(txt, needle2)
+            matched = true
+        end
+    catch _e
+        matched = false
+    end
+    remove_file(tmp)
+    return matched
+end
+
+fn is_clang_cc(cc: str) -> bool
+    if len(cc) == 0 -> return false
+    if contains(cc, "clang") -> return true
+    return cc_probe_contains(cc, "--version", "clang", "Clang")
+end
+
+fn is_mingw_cc(cc: str) -> bool
+    if len(cc) == 0 -> return false
+    if contains(cc, "mingw") or contains(cc, "MINGW") -> return true
+    return cc_probe_contains(cc, "-dumpmachine", "mingw", "MINGW")
+end
+
+fn default_out_name(input: str, emit_c: bool, compile_only: bool, freestanding: bool, tk: TargetKind, has_ld: bool) -> str
+    stem = input
+    if ends_with(input, ".fooli") and len(input) > 6
+        stem = substr(input, 0, len(input) - 6)
+    else
+        i = len(input)
+        while i > 0
+            ch = substr(input, i - 1, 1)
+            if ch == "/" or ch == "\\" -> break
+            if ch == "."
+                if i > 1 -> stem = substr(input, 0, i - 1)
+                break
+            end
+            i -= 1
+        end
+    end
+    ext = ""
+    if emit_c
+        ext = ".c"
+    else if compile_only
+        ext = ".o"
+    else if tk == TargetKind.TargetUefiX64
+        ext = ".efi"
+    else if freestanding and has_ld
+        ext = ".elf"
+    else if freestanding
+        ext = ".o"
+    end
+    res = stem + ext
+    if res == input
+        if emit_c -> return res + ".c"
+        if compile_only or freestanding -> return res + ".o"
+        return res + ".out"
+    end
+    return res
+end
+
+fn apply_toml_config(opts: BuildOpts, cfg: FoolishConfig)
+    if len(opts.input) == 0 -> opts.input = cfg.entry
+    if len(opts.out_path) == 0 and len(cfg.output) > 0 -> opts.out_path = cfg.output
+    if len(opts.target) == 0 and len(cfg.target) > 0 -> opts.target = cfg.target
+    if len(opts.cc) == 0 and len(cfg.cc) > 0 -> opts.cc = cfg.cc
+    if len(opts.linker_script) == 0 and len(cfg.linker_script) > 0 -> opts.linker_script = cfg.linker_script
+    if not opts.freestanding and cfg.has_freestanding and cfg.freestanding
+        opts.freestanding = true
+    end
+    merged_libs: str[] = []
+    i = 0
+    while i < len(cfg.libs)
+        push(merged_libs, cfg.libs[i])
+        i += 1
+    end
+    i = 0
+    while i < len(opts.libs)
+        push(merged_libs, opts.libs[i])
+        i += 1
+    end
+    opts.libs = merged_libs
+
+    merged_cf: str[] = []
+    i = 0
+    while i < len(cfg.cflags)
+        push(merged_cf, cfg.cflags[i])
+        i += 1
+    end
+    i = 0
+    while i < len(opts.cflags)
+        push(merged_cf, opts.cflags[i])
+        i += 1
+    end
+    opts.cflags = merged_cf
+
+    merged_lf: str[] = []
+    i = 0
+    while i < len(cfg.ldflags)
+        push(merged_lf, cfg.ldflags[i])
+        i += 1
+    end
+    i = 0
+    while i < len(opts.ldflags)
+        push(merged_lf, opts.ldflags[i])
+        i += 1
+    end
+    opts.ldflags = merged_lf
+end
+
+fn compile_source_ex(input_path: str, freestanding: bool, tk: TargetKind, test_mode: bool, diag: DiagState) -> CodegenResult
+    prog = parse_file_with_imports(input_path, diag)
+    if prog == null or diag.had_error
+        return CodegenResult("", false, false, 0, false)
+    end
+    return cg_generate_ex(input_path, prog, diag, freestanding, tk, test_mode)
+end
+
+fn native_default_out_name(input: str, target: str, freestanding: bool) -> str
+    stem = input
+    if ends_with(input, ".fooli") and len(input) > 6
+        stem = substr(input, 0, len(input) - 6)
+    else
+        i = len(input)
+        while i > 0
+            ch = substr(input, i - 1, 1)
+            if ch == "/" or ch == "\\" -> break
+            if ch == "."
+                if i > 1 -> stem = substr(input, 0, i - 1)
+                break
+            end
+            i -= 1
+        end
+    end
+    if target == "uefi-x64" -> return stem + ".efi"
+    if target == "win-x64" -> return stem + ".exe"
+    if freestanding -> return stem + ".elf"
+    if stem == input -> return stem + ".out"
+    return stem
+end
+
+fn merge_native_rt_ex(prog: Program, is_win: bool, diag: DiagState) -> bool
+    rt_src = ""
+    if is_win
+        rt_src = native_rt_win_source()
+    else
+        rt_src = native_rt_source()
+    end
+    diag_register(diag, "<native_rt>", rt_src)
+    lres = lex_source_at(diag, "<native_rt>", rt_src, 1, 1)
+    if not lres.ok or diag.had_error -> return false
+    rt_prog = parse_tokens("<native_rt>", lres.tokens, diag)
+    if rt_prog == null or diag.had_error -> return false
+    i = 0
+    while i < len(rt_prog.aliases)
+        push(prog.aliases, rt_prog.aliases[i])
+        i += 1
+    end
+    i = 0
+    while i < len(rt_prog.consts)
+        push(prog.consts, rt_prog.consts[i])
+        i += 1
+    end
+    i = 0
+    while i < len(rt_prog.globals)
+        push(prog.globals, rt_prog.globals[i])
+        i += 1
+    end
+    i = 0
+    while i < len(rt_prog.enums)
+        push(prog.enums, rt_prog.enums[i])
+        i += 1
+    end
+    i = 0
+    while i < len(rt_prog.structs)
+        push(prog.structs, rt_prog.structs[i])
+        i += 1
+    end
+    i = 0
+    while i < len(rt_prog.funcs)
+        push(prog.funcs, rt_prog.funcs[i])
+        i += 1
+    end
+    return true
+end
+
+fn native_semantic_check(input_path: str, freestanding: bool, tk: TargetKind, diag: DiagState) -> bool
+    sem_fs = freestanding
+    if tk == TargetKind.TargetUefiX64
+        sem_fs = true
+    end
+    sem_prog = parse_file_with_imports(input_path, diag)
+    if sem_prog == null or diag.had_error
+        return false
+    end
+    sem_res = cg_generate_ex(input_path, sem_prog, diag, sem_fs, tk, false)
+    if not sem_res.ok or diag.had_error
+        return false
+    end
+    return true
+end
+
+fn compile_native(input_path: str, out_path: str, freestanding: bool, tk: TargetKind, fmt: int, default_abi: AbiKind, opt_enabled: bool, diag: DiagState) -> bool
+    if not native_semantic_check(input_path, freestanding, tk, diag)
+        print_diag_err(diag)
+        return false
+    end
+    prog = parse_file_with_imports(input_path, diag)
+    if prog == null or diag.had_error
+        print_diag_err(diag)
+        return false
+    end
+    if not freestanding and (fmt == X64_FMT_ELF64 or fmt == X64_FMT_PE_WIN64)
+        if not merge_native_rt_ex(prog, fmt == X64_FMT_PE_WIN64, diag)
+            print_diag_err(diag)
+            return false
+        end
+    end
+    ir = ir_lower_program_opt(prog, diag, freestanding, default_abi, opt_enabled)
+    if not ir.ok or diag.had_error
+        print_diag_err(diag)
+        return false
+    end
+    code = x64_compile_ex_opt(ir, fmt, opt_enabled, diag)
+    if not code.ok or diag.had_error
+        print_diag_err(diag)
+        return false
+    end
+    if fmt == X64_FMT_ELF64
+        if not elf64_write_exe(out_path, code, not freestanding, diag)
+            print_diag_err(diag)
+            return false
+        end
+    else
+        if not pe64_write_exe(out_path, code, diag)
+            print_diag_err(diag)
+            return false
+        end
+    end
+    return true
+end
+
+fn detect_x86_64_runner(tmp_bin: str) -> str
+    if is_win_host()
+        return ""
+    end
+    if exec("arch=$(uname -m 2>/dev/null); case \"$arch\" in x86_64|amd64) exit 0;; *) exit 1;; esac") == 0
+        return sh_quote(tmp_bin)
+    end
+    if cmd_exists("qemu-x86_64")
+        return "qemu-x86_64 " + sh_quote(tmp_bin)
+    end
+    return ""
+end
+
+fn invoke_cc_ex(c_code: str, out_path: str, opts: BuildOpts, tk: TargetKind, need_math: bool, need_threads: bool) -> bool
+    cc = opts.cc
+    if len(cc) == 0 -> cc = find_c_compiler()
+    if len(cc) == 0
+        diag_eprintln("Error: neither 'gcc' nor 'clang' was found in PATH")
+        return false
+    end
+    tmp_c = make_temp_path(".c")
+    if len(tmp_c) == 0
+        diag_eprintln("Error: cannot create temporary C file")
+        return false
+    end
+    if not write_file(tmp_c, c_code)
+        remove_file(tmp_c)
+        diag_eprintln("Error: failed to write temporary C file")
+        return false
+    end
+
+    clang_cc = is_clang_cc(cc)
+    has_ld = len(opts.linker_script) > 0
+    do_c_only = opts.compile_only or (opts.freestanding and not has_ld and tk != TargetKind.TargetUefiX64)
+
+    if not do_c_only and tk == TargetKind.TargetUefiX64 and not clang_cc and not is_mingw_cc(cc)
+        diag_eprintln("Error: linking PE32+ UEFI executable (.efi) requires '--cc clang' (with lld) or a MinGW toolchain (e.g. x86_64-w64-mingw32-gcc); '{cc}' is not a MinGW/Clang compiler. Use '-c' or '--emit-c' to compile without linking.")
+        remove_file(tmp_c)
+        return false
+    end
+
+    gcc_elf_bare = (not clang_cc) and opts.freestanding and tk != TargetKind.TargetUefiX64 and (tk == TargetKind.TargetElfX64 or (not do_c_only and has_ld))
+    has_ld_lld = cmd_exists("ld.lld")
+    split_elf_lld = (not do_c_only) and opts.freestanding and has_ld and tk == TargetKind.TargetElfX64 and clang_cc and has_ld_lld
+
+    tmp_o = ""
+    cc_out = out_path
+    if split_elf_lld
+        tmp_o = make_temp_path(".o")
+        if len(tmp_o) == 0
+            remove_file(tmp_c)
+            diag_eprintln("Error: cannot create temporary object file")
+            return false
+        end
+        cc_out = tmp_o
+    end
+
+    has_lm = false
+    has_pthread = false
+    i = 0
+    while i < len(opts.libs)
+        if opts.libs[i] == "-lm" -> has_lm = true
+        if opts.libs[i] == "-pthread" or opts.libs[i] == "-lpthread" -> has_pthread = true
+        i += 1
+    end
+    auto_lm = (not opts.freestanding) and (not do_c_only) and need_math and (not has_lm)
+    auto_pthread = (not opts.freestanding) and need_threads and (not has_pthread)
+
+    parts: str[] = []
+    push(parts, sh_quote(cc))
+    push(parts, "-std=c99 -O2")
+
+    if tk == TargetKind.TargetUefiX64
+        if clang_cc -> push(parts, "--target=x86_64-unknown-windows")
+        push(parts, "-mno-red-zone -fno-stack-protector -fshort-wchar")
+    else if tk == TargetKind.TargetElfX64
+        if clang_cc
+            push(parts, "--target=x86_64-unknown-none-elf")
+        else
+            push(parts, "-fno-pie")
+        end
+        push(parts, "-mno-red-zone -fno-stack-protector")
+    else if tk == TargetKind.TargetCustom and len(opts.target) > 0
+        push(parts, sh_quote("--target={opts.target}"))
+    end
+
+    if gcc_elf_bare and tk != TargetKind.TargetElfX64
+        push(parts, "-fno-pie")
+    end
+    if opts.freestanding -> push(parts, "-ffreestanding")
+    if do_c_only or split_elf_lld -> push(parts, "-c")
+
+    i = 0
+    while i < len(opts.cflags)
+        push(parts, sh_quote(opts.cflags[i]))
+        i += 1
+    end
+    if not opts.freestanding and auto_pthread -> push(parts, "-pthread")
+
+    push(parts, sh_quote(tmp_c))
+    push(parts, "-o")
+    push(parts, sh_quote(cc_out))
+
+    if not do_c_only and not split_elf_lld
+        if opts.freestanding
+            if tk == TargetKind.TargetUefiX64
+                if clang_cc
+                    push(parts, "-nostdlib -fuse-ld=lld -Wl,-subsystem:efi_application -Wl,-entry:efi_main")
+                else
+                    push(parts, "-nostdlib -Wl,-subsystem,efi_application -Wl,-e,efi_main")
+                end
+            end
+            if gcc_elf_bare
+                push(parts, "-no-pie -static -Wl,--build-id=none")
+            end
+            if has_ld
+                push(parts, "-T")
+                push(parts, sh_quote(opts.linker_script))
+                push(parts, "-nostdlib")
+            end
+        else
+            if auto_lm -> push(parts, "-lm")
+            i = 0
+            while i < len(opts.libs)
+                push(parts, sh_quote(opts.libs[i]))
+                i += 1
+            end
+        end
+        i = 0
+        while i < len(opts.ldflags)
+            push(parts, sh_quote(opts.ldflags[i]))
+            i += 1
+        end
+    end
+
+    rc = exec_cmd(join(parts, " "))
+    remove_file(tmp_c)
+    if rc != 0
+        if len(tmp_o) > 0 -> remove_file(tmp_o)
+        diag_eprintln("Error: native compilation with '{cc}' failed")
+        return false
+    end
+
+    if split_elf_lld
+        lparts: str[] = []
+        push(lparts, "ld.lld -T")
+        push(lparts, sh_quote(opts.linker_script))
+        push(lparts, sh_quote(tmp_o))
+        push(lparts, "-o")
+        push(lparts, sh_quote(out_path))
+        i = 0
+        while i < len(opts.ldflags)
+            lf = opts.ldflags[i]
+            if starts_with(lf, "-fuse-ld=") or lf == "-nostdlib"
+                i += 1
+                continue
+            end
+            if starts_with(lf, "-Wl,") and len(lf) > 4
+                push(lparts, sh_quote(substr(lf, 4, len(lf) - 4)))
+            else
+                push(lparts, sh_quote(lf))
+            end
+            i += 1
+        end
+        rc = exec_cmd(join(lparts, " "))
+        remove_file(tmp_o)
+        if rc != 0
+            diag_eprintln("Error: linking with 'ld.lld' failed")
+            return false
+        end
+    end
+    return true
+end
+
+fn cmd_info(argv: str[])
+    ascii_only = false
+    i = 1
+    while i < len(argv)
+        a = argv[i]
+        if a == "--ascii" or a == "--no-color"
+            ascii_only = true
+        else
+            diag_eprintln("Error: unknown option '{a}' for info")
+            print_usage()
+            exit(1)
+        end
+        i += 1
+    end
+    print_foolish_info(ascii_only)
+end
+
+fn cmd_check(argv: str[])
+    opts = bo_new()
+    i = 1
+    while i < len(argv)
+        a = argv[i]
+        if a == "--freestanding"
+            opts.freestanding = true
+        else if a == "--native"
+            opts.native_backend = true
+        else if a == "--no-opt" or a == "-O0"
+            opts.no_opt = true
+        else if a == "--backend"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing backend name after '--backend' (expected 'c' or 'native')")
+                exit(1)
+            end
+            i += 1
+            bk = argv[i]
+            if bk == "native"
+                opts.native_backend = true
+            else if bk == "c"
+                opts.native_backend = false
+            else
+                diag_eprintln("Error: unknown backend '{bk}' (expected 'c' or 'native')")
+                exit(1)
+            end
+        else if a == "--target"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing target after '--target'")
+                exit(1)
+            end
+            i += 1
+            opts.target = argv[i]
+        else if a == "--deny-warnings"
+            opts.deny_warnings = true
+        else if a == "--no-warnings"
+            opts.no_warnings = true
+        else if starts_with(a, "-")
+            diag_eprintln("Error: unknown option '{a}' for check")
+            exit(1)
+        else if len(opts.input) == 0
+            opts.input = a
+        else
+            diag_eprintln("Error: unexpected extra argument '{a}'")
+            exit(1)
+        end
+        i += 1
+    end
+    diag = diag_new()
+    diag_set_warnings(diag, not opts.no_warnings, opts.deny_warnings)
+    if len(opts.input) == 0
+        cfg = load_foolish_toml("foolish.toml", diag)
+        if not cfg.exists
+            diag_eprintln("Error: 'check' expects an input file (or a foolish.toml in the current directory)")
+            print_usage()
+            exit(1)
+        end
+        if not cfg.ok
+            print_diag_err(diag)
+            exit(1)
+        end
+        apply_toml_config(opts, cfg)
+    end
+    tk = classify_target(opts.target)
+    if tk == TargetKind.TargetUefiX64
+        opts.freestanding = true
+    end
+    if opts.native_backend
+        if not native_semantic_check(opts.input, opts.freestanding, tk, diag)
+            print_diag_err(diag)
+            exit(1)
+        end
+        prog = parse_file_with_imports(opts.input, diag)
+        if prog == null or diag.had_error
+            print_diag_err(diag)
+            exit(1)
+        end
+        def_abi = AbiKind.AbiSysv
+        if opts.target == "uefi-x64" or opts.target == "win-x64"
+            def_abi = AbiKind.AbiMs
+        end
+        if not opts.freestanding and opts.target != "uefi-x64" and opts.target != "elf-x64"
+            if not merge_native_rt_ex(prog, def_abi == AbiKind.AbiMs, diag)
+                print_diag_err(diag)
+                exit(1)
+            end
+        end
+        ir = ir_lower_program_opt(prog, diag, opts.freestanding, def_abi, not opts.no_opt)
+        if not ir.ok or diag.had_error
+            print_diag_err(diag)
+            exit(1)
+        end
+        n_decls = ast_decl_count(prog)
+        show "OK (native IR): {n_decls} decls"
+        return
+    end
+    prog = parse_file_with_imports(opts.input, diag)
+    if prog == null or diag.had_error
+        print_diag_err(diag)
+        exit(1)
+    end
+    res = cg_generate_ex(opts.input, prog, diag, opts.freestanding, tk, false)
+    if not res.ok or diag.had_error
+        print_diag_err(diag)
+        exit(1)
+    end
+    n_decls = ast_decl_count(prog)
+    show "OK: {n_decls} decls"
+end
+
+fn cmd_build(argv: str[])
+    opts = bo_new()
+    i = 1
+    while i < len(argv)
+        a = argv[i]
+        if a == "-o"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing path after '-o'")
+                exit(1)
+            end
+            i += 1
+            opts.out_path = argv[i]
+        else if a == "--target"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing target after '--target'")
+                exit(1)
+            end
+            i += 1
+            opts.target = argv[i]
+        else if a == "--cc"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing compiler after '--cc'")
+                exit(1)
+            end
+            i += 1
+            opts.cc = argv[i]
+        else if a == "--linker-script"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing path after '--linker-script'")
+                exit(1)
+            end
+            i += 1
+            opts.linker_script = argv[i]
+        else if a == "--cflag"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing flag after '--cflag'")
+                exit(1)
+            end
+            i += 1
+            push(opts.cflags, argv[i])
+        else if a == "--ldflag"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing flag after '--ldflag'")
+                exit(1)
+            end
+            i += 1
+            push(opts.ldflags, argv[i])
+        else if a == "--emit-c"
+            opts.emit_c = true
+        else if a == "--emit-ir"
+            opts.emit_ir = true
+        else if a == "--native"
+            opts.native_backend = true
+        else if a == "--no-opt" or a == "-O0"
+            opts.no_opt = true
+        else if a == "--backend"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing backend name after '--backend' (expected 'c' or 'native')")
+                exit(1)
+            end
+            i += 1
+            bk = argv[i]
+            if bk == "native"
+                opts.native_backend = true
+            else if bk == "c"
+                opts.native_backend = false
+            else
+                diag_eprintln("Error: unknown backend '{bk}' (expected 'c' or 'native')")
+                exit(1)
+            end
+        else if a == "--freestanding"
+            opts.freestanding = true
+        else if a == "-c"
+            opts.compile_only = true
+        else if a == "--deny-warnings"
+            opts.deny_warnings = true
+        else if a == "--no-warnings"
+            opts.no_warnings = true
+        else if starts_with(a, "-l") and len(a) > 2
+            push(opts.libs, a)
+        else if starts_with(a, "-")
+            diag_eprintln("Error: unknown option '{a}' for build")
+            exit(1)
+        else if len(opts.input) == 0
+            opts.input = a
+        else
+            diag_eprintln("Error: unexpected extra argument '{a}'")
+            exit(1)
+        end
+        i += 1
+    end
+    diag = diag_new()
+    diag_set_warnings(diag, not opts.no_warnings, opts.deny_warnings)
+    if len(opts.input) == 0
+        cfg = load_foolish_toml("foolish.toml", diag)
+        if not cfg.exists
+            diag_eprintln("Error: 'build' expects an input file (or a foolish.toml in the current directory)")
+            print_usage()
+            exit(1)
+        end
+        if not cfg.ok
+            print_diag_err(diag)
+            exit(1)
+        end
+        apply_toml_config(opts, cfg)
+    end
+    tk = classify_target(opts.target)
+    if tk == TargetKind.TargetUefiX64
+        opts.freestanding = true
+    end
+    if opts.emit_ir
+        if not native_semantic_check(opts.input, opts.freestanding, tk, diag)
+            print_diag_err(diag)
+            exit(1)
+        end
+        prog = parse_file_with_imports(opts.input, diag)
+        if prog == null or diag.had_error
+            print_diag_err(diag)
+            exit(1)
+        end
+        def_abi = AbiKind.AbiSysv
+        if opts.target == "uefi-x64" or opts.target == "win-x64"
+            def_abi = AbiKind.AbiMs
+        end
+        if not opts.freestanding and opts.target != "uefi-x64" and opts.target != "elf-x64"
+            if not merge_native_rt_ex(prog, def_abi == AbiKind.AbiMs, diag)
+                print_diag_err(diag)
+                exit(1)
+            end
+        end
+        ir = ir_lower_program_opt(prog, diag, opts.freestanding, def_abi, not opts.no_opt)
+        if not ir.ok or diag.had_error
+            print_diag_err(diag)
+            exit(1)
+        end
+        dump = ir_dump(ir)
+        if len(opts.out_path) > 0
+            if not write_file(opts.out_path, dump)
+                diag_eprintln("Error: cannot write output file '{opts.out_path}'")
+                exit(1)
+            end
+        else
+            _ = write(1, dump, len(dump) as u64)
+        end
+        return
+    end
+    if opts.native_backend
+        if opts.emit_c
+            diag_eprintln("Error: '--emit-c' cannot be combined with '--native' (use '--emit-ir' instead)")
+            exit(1)
+        end
+        fmt = X64_FMT_ELF64
+        def_abi = AbiKind.AbiSysv
+        if opts.target == "uefi-x64"
+            opts.freestanding = true
+            fmt = X64_FMT_PE_UEFI64
+            def_abi = AbiKind.AbiMs
+        else if opts.target == "win-x64"
+            fmt = X64_FMT_PE_WIN64
+            def_abi = AbiKind.AbiMs
+        else if len(opts.target) > 0 and opts.target != "elf-x64"
+            diag_eprintln("Error: native backend (v2.4) supports targets 'elf-x64', 'win-x64', and 'uefi-x64' (got '{opts.target}')")
+            exit(1)
+        end
+        if len(opts.out_path) == 0
+            opts.out_path = native_default_out_name(opts.input, opts.target, opts.freestanding)
+        end
+        if not compile_native(opts.input, opts.out_path, opts.freestanding, tk, fmt, def_abi, not opts.no_opt, diag)
+            exit(1)
+        end
+        return
+    end
+    if len(opts.out_path) == 0
+        opts.out_path = default_out_name(opts.input, opts.emit_c, opts.compile_only, opts.freestanding, tk, len(opts.linker_script) > 0)
+    end
+    res = compile_source_ex(opts.input, opts.freestanding, tk, false, diag)
+    if not res.ok or diag.had_error
+        print_diag_err(diag)
+        exit(1)
+    end
+    if opts.emit_c
+        if not write_file(opts.out_path, res.c_code)
+            diag_eprintln("Error: cannot write output file '{opts.out_path}'")
+            exit(1)
+        end
+        return
+    end
+    if not invoke_cc_ex(res.c_code, opts.out_path, opts, tk, res.need_math, res.need_threads)
+        exit(1)
+    end
+end
+
+fn cmd_run(argv: str[])
+    opts = bo_new()
+    prog_args: str[] = []
+    i = 1
+    while i < len(argv)
+        a = argv[i]
+        if a == "--"
+            i += 1
+            while i < len(argv)
+                push(prog_args, argv[i])
+                i += 1
+            end
+            break
+        else if a == "--native"
+            opts.native_backend = true
+        else if a == "--no-opt" or a == "-O0"
+            opts.no_opt = true
+        else if a == "--backend"
+            if i + 1 >= len(argv)
+                diag_eprintln("Error: missing backend name after '--backend' (expected 'c' or 'native')")
+                exit(1)
+            end
+            i += 1
+            bk = argv[i]
+            if bk == "native"
+                opts.native_backend = true
+            else if bk == "c"
+                opts.native_backend = false
+            else
+                diag_eprintln("Error: unknown backend '{bk}' (expected 'c' or 'native')")
+                exit(1)
+            end
+        else if a == "--deny-warnings"
+            opts.deny_warnings = true
+        else if a == "--no-warnings"
+            opts.no_warnings = true
+        else if len(opts.input) == 0 and not starts_with(a, "-")
+            opts.input = a
+            i += 1
+            while i < len(argv)
+                push(prog_args, argv[i])
+                i += 1
+            end
+            break
+        else if starts_with(a, "-")
+            diag_eprintln("Error: unknown option '{a}' for run")
+            exit(1)
+        end
+        i += 1
+    end
+    diag = diag_new()
+    diag_set_warnings(diag, not opts.no_warnings, opts.deny_warnings)
+    if len(opts.input) == 0
+        cfg = load_foolish_toml("foolish.toml", diag)
+        if not cfg.exists
+            diag_eprintln("Error: 'run' expects an input file (or a foolish.toml in the current directory)")
+            print_usage()
+            exit(1)
+        end
+        if not cfg.ok
+            print_diag_err(diag)
+            exit(1)
+        end
+        apply_toml_config(opts, cfg)
+    end
+    tk = classify_target(opts.target)
+    if opts.freestanding or tk == TargetKind.TargetUefiX64 or tk == TargetKind.TargetElfX64
+        diag_eprintln("Error: cannot 'run' a freestanding/bare-metal project directly; use 'foolish build'")
+        exit(1)
+    end
+    if opts.native_backend
+        if is_win_host() or opts.target == "win-x64"
+            if not is_win_host()
+                diag_eprintln("Error: cannot 'run' a win-x64 PE32+ binary on non-Windows host; use 'foolish build --native --target win-x64'")
+                exit(1)
+            end
+            tmp_bin = make_temp_path(".exe")
+            if len(tmp_bin) == 0
+                diag_eprintln("Error: cannot create temporary executable")
+                exit(1)
+            end
+            if not compile_native(opts.input, tmp_bin, false, tk, X64_FMT_PE_WIN64, AbiKind.AbiMs, not opts.no_opt, diag)
+                remove_file(tmp_bin)
+                exit(1)
+            end
+            parts: str[] = []
+            push(parts, sh_quote(tmp_bin))
+            i = 0
+            while i < len(prog_args)
+                push(parts, sh_quote(prog_args[i]))
+                i += 1
+            end
+            rc = exec_cmd(join(parts, " "))
+            remove_file(tmp_bin)
+            if rc != 0
+                exit(rc as i32)
+            end
+            return
+        end
+        tmp_bin = make_temp_path(".elf")
+        if len(tmp_bin) == 0
+            diag_eprintln("Error: cannot create temporary executable")
+            exit(1)
+        end
+        if not compile_native(opts.input, tmp_bin, false, tk, X64_FMT_ELF64, AbiKind.AbiSysv, not opts.no_opt, diag)
+            remove_file(tmp_bin)
+            exit(1)
+        end
+        runner = detect_x86_64_runner(tmp_bin)
+        if len(runner) == 0
+            remove_file(tmp_bin)
+            diag_eprintln("Error: host architecture is not x86_64 and 'qemu-x86_64' was not found; use 'foolish build --native' to generate an ELF64 executable")
+            exit(1)
+        end
+        parts: str[] = []
+        push(parts, runner)
+        i = 0
+        while i < len(prog_args)
+            push(parts, sh_quote(prog_args[i]))
+            i += 1
+        end
+        rc = exec_cmd(join(parts, " "))
+        remove_file(tmp_bin)
+        if rc != 0
+            exit(rc as i32)
+        end
+        return
+    end
+    res = compile_source_ex(opts.input, false, tk, false, diag)
+    if not res.ok or diag.had_error
+        print_diag_err(diag)
+        exit(1)
+    end
+    bin_ext = ".bin"
+    if is_win_host() -> bin_ext = ".exe"
+    tmp_bin = make_temp_path(bin_ext)
+    if len(tmp_bin) == 0
+        diag_eprintln("Error: cannot create temporary executable")
+        exit(1)
+    end
+    if not invoke_cc_ex(res.c_code, tmp_bin, opts, tk, res.need_math, res.need_threads)
+        remove_file(tmp_bin)
+        exit(1)
+    end
+    parts: str[] = []
+    push(parts, sh_quote(tmp_bin))
+    i = 0
+    while i < len(prog_args)
+        push(parts, sh_quote(prog_args[i]))
+        i += 1
+    end
+    rc = exec_cmd(join(parts, " "))
+    remove_file(tmp_bin)
+    if rc != 0
+        exit(rc as i32)
+    end
+end
+
+fn is_dir_path(p: str) -> bool
+    if is_win_host()
+        norm = replace(p, "/", "\\")
+        qn = sh_quote(norm + "\\")
+        return exec("cmd /c if exist {qn} (exit 0) else (exit 1)") == 0
+    end
+    qp = sh_quote(p)
+    return exec("test -d {qp}") == 0
+end
+
+fn collect_test_files(dir: str, out: str[])
+    entries: str[] = []
+    try
+        entries = list_dir(dir)
+    catch _e
+        return
+    end
+    sort(entries)
+    i = 0
+    while i < len(entries)
+        nm = entries[i]
+        if nm == "." or nm == ".." or nm == ".git" or nm == "build"
+            i += 1
+            continue
+        end
+        sep = "/"
+        if len(dir) > 0 and substr(dir, len(dir) - 1, 1) == "/" -> sep = ""
+        full = "{dir}{sep}{nm}"
+        if is_dir_path(full)
+            collect_test_files(full, out)
+        else if ends_with(nm, "_test.fooli")
+            push(out, full)
+        end
+        i += 1
+    end
+end
+
+fn cmd_test(argv: str[])
+    opts = bo_new()
+    target_path = ""
+    i = 1
+    while i < len(argv)
+        a = argv[i]
+        if a == "--deny-warnings"
+            opts.deny_warnings = true
+        else if a == "--no-warnings"
+            opts.no_warnings = true
+        else if starts_with(a, "-")
+            diag_eprintln("Error: unknown option '{a}' for test")
+            exit(1)
+        else if len(target_path) == 0
+            target_path = a
+        else
+            diag_eprintln("Error: unexpected extra argument '{a}'")
+            exit(1)
+        end
+        i += 1
+    end
+
+    files: str[] = []
+    if len(target_path) == 0
+        tdiag = diag_new()
+        diag_set_warnings(tdiag, not opts.no_warnings, opts.deny_warnings)
+        cfg = load_foolish_toml("foolish.toml", tdiag)
+        if cfg.exists
+            if not cfg.ok
+                print_diag_err(tdiag)
+                exit(1)
+            end
+            apply_toml_config(opts, cfg)
+            tk = classify_target(opts.target)
+            if opts.freestanding or tk == TargetKind.TargetUefiX64 or tk == TargetKind.TargetElfX64
+                diag_eprintln("Error: 'test' is only supported for hosted projects")
+                exit(1)
+            end
+            push(files, opts.input)
+        else
+            collect_test_files(".", files)
+            sort(files)
+        end
+    else if is_dir_path(target_path)
+        collect_test_files(target_path, files)
+        sort(files)
+    else
+        push(files, target_path)
+    end
+
+    if len(files) == 0
+        diag_eprintln("Error: no test files (*_test.fooli) found")
+        exit(1)
+    end
+
+    files_failed = 0
+    files_passed = 0
+    i = 0
+    while i < len(files)
+        fp = files[i]
+        show "Running {fp}"
+        fdiag = diag_new()
+        diag_set_warnings(fdiag, not opts.no_warnings, opts.deny_warnings)
+        res = compile_source_ex(fp, false, TargetKind.TargetNative, true, fdiag)
+        if not res.ok or fdiag.had_error
+            print_diag_err(fdiag)
+            files_failed += 1
+            i += 1
+            continue
+        end
+        if res.test_count == 0
+            show "  (no @test functions)"
+            files_passed += 1
+            i += 1
+            continue
+        end
+        text_ext = ".test"
+        if is_win_host() -> text_ext = ".exe"
+        tmp_bin = make_temp_path(text_ext)
+        if len(tmp_bin) == 0
+            diag_eprintln("Error: cannot create temporary test binary")
+            exit(1)
+        end
+        if not invoke_cc_ex(res.c_code, tmp_bin, opts, TargetKind.TargetNative, res.need_math, res.need_threads)
+            remove_file(tmp_bin)
+            files_failed += 1
+            i += 1
+            continue
+        end
+        rc = exec_cmd(sh_quote(tmp_bin))
+        remove_file(tmp_bin)
+        if rc == 0
+            files_passed += 1
+        else
+            files_failed += 1
+        end
+        i += 1
+    end
+    if len(files) > 1
+        show "Summary: {files_passed} file(s) passed, {files_failed} failed"
+    end
+    if files_failed > 0
+        exit(1)
+    end
+end
+
+fn cli_main()
+    argv = args()
+    if len(argv) < 1
+        print_usage()
+        exit(1)
+    end
+    cmd = argv[0]
+    if cmd == "--version" or cmd == "-V"
+        if len(argv) != 1
+            diag_eprintln("Error: unexpected extra argument after '{cmd}'")
+            print_usage()
+            exit(1)
+        end
+        show "Foolish {SELFHOST_VERSION}"
+        return
+    end
+    if cmd == "info"
+        cmd_info(argv)
+        return
+    end
+    if cmd == "check"
+        cmd_check(argv)
+        return
+    end
+    if cmd == "build"
+        cmd_build(argv)
+        return
+    end
+    if cmd == "run"
+        cmd_run(argv)
+        return
+    end
+    if cmd == "test"
+        cmd_test(argv)
+        return
+    end
+    diag_eprintln("Error: unknown command '{cmd}'")
+    print_usage()
+    exit(1)
+end
+
+cli_main()

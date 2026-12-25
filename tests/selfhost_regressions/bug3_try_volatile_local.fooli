@@ -1,0 +1,24 @@
+# Regression test #3: local variables modified inside try survive catch under -O2
+
+fn test_int_local()
+    x = 1
+    try
+        x = 2
+        throw "a"
+    catch e
+        show x
+    end
+end
+
+fn test_str_local()
+    s = "before"
+    try
+        s = "after"
+        throw "b"
+    catch e
+        show s
+    end
+end
+
+test_int_local()
+test_str_local()

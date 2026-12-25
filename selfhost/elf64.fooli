@@ -1,0 +1,335 @@
+# selfhost/elf64.fooli — Pure Foolish static ELF64 (EM_X86_64, little-endian) executable writer (v2.4.0)
+# Emits 0 PT_INTERP segments, deterministic headers, .comment, .symtab/.strtab (incl. @export), and section headers.
+
+import "lexer.fooli"
+import "x86_64.fooli"
+
+extern "sys/stat.h" fn chmod(path: str, mode: u32) -> i32
+
+const ELF_PT_LOAD = 1
+const ELF_PF_X    = 1
+const ELF_PF_W    = 2
+const ELF_PF_R    = 4
+
+const ELF_SHT_NULL     = 0
+const ELF_SHT_PROGBITS = 1
+const ELF_SHT_SYMTAB   = 2
+const ELF_SHT_STRTAB   = 3
+const ELF_SHT_NOBITS   = 8
+
+const ELF_SHF_WRITE     = 1
+const ELF_SHF_ALLOC     = 2
+const ELF_SHF_EXECINSTR = 4
+const ELF_SHF_MERGE     = 0x10
+const ELF_SHF_STRINGS   = 0x20
+
+const ELF_STB_GLOBAL = 1
+const ELF_STT_OBJECT = 1
+const ELF_STT_FUNC   = 2
+
+struct ElfShdrEntry
+    name_off: int
+    sh_type: int
+    sh_flags: u64
+    sh_addr: u64
+    sh_offset: u64
+    sh_size: u64
+    sh_link: int
+    sh_info: int
+    sh_align: u64
+    sh_entsize: u64
+end
+
+fn elf_append_cstr(buf: u8[], s: str) -> int
+    off = len(buf)
+    n = len(s)
+    i = 0
+    while i < n
+        x64_b(buf, ord(substr(s, i, 1)))
+        i += 1
+    end
+    x64_b(buf, 0)
+    return off
+end
+
+fn elf_append_bytes(dst: u8[], src: u8[])
+    n = len(src)
+    i = 0
+    while i < n
+        push(dst, src[i])
+        i += 1
+    end
+end
+
+fn elf_hash_add(seen: str[], htbl: int[], nm: str) -> bool
+    cap = len(htbl)
+    mask: u64 = (cap - 1) as u64
+    idx = (x64_hash_str(nm) & mask) as int
+    while htbl[idx] != 0
+        if seen[htbl[idx] - 1] == nm -> return false
+        idx = (idx + 1) & (cap - 1)
+    end
+    push(seen, nm)
+    htbl[idx] = len(seen)
+    return true
+end
+
+fn elf_emit_sym(buf: u8[], name_off: int, st_info: int, shndx: int, st_value: u64, st_size: u64)
+    x64_u32(buf, name_off)
+    x64_b(buf, st_info)
+    x64_b(buf, 0)           # st_other
+    x64_u16(buf, shndx)     # st_shndx
+    x64_u64(buf, st_value)  # st_value
+    x64_u64(buf, st_size)   # st_size
+end
+
+fn elf_emit_phdr(out: u8[], p_type: int, p_flags: int, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64)
+    x64_u32(out, p_type)
+    x64_u32(out, p_flags)
+    x64_u64(out, p_offset)
+    x64_u64(out, p_vaddr)
+    x64_u64(out, p_vaddr)   # p_paddr == p_vaddr
+    x64_u64(out, p_filesz)
+    x64_u64(out, p_memsz)
+    x64_u64(out, p_align)
+end
+
+fn elf_emit_shdr(out: u8[], sh: ElfShdrEntry)
+    x64_u32(out, sh.name_off)
+    x64_u32(out, sh.sh_type)
+    x64_u64(out, sh.sh_flags)
+    x64_u64(out, sh.sh_addr)
+    x64_u64(out, sh.sh_offset)
+    x64_u64(out, sh.sh_size)
+    x64_u32(out, sh.sh_link)
+    x64_u32(out, sh.sh_info)
+    x64_u64(out, sh.sh_align)
+    x64_u64(out, sh.sh_entsize)
+end
+
+fn elf64_build(code: X64CodeResult) -> u8[]
+    out: u8[] = []
+    phnum = 1
+    if code.has_rw_seg -> phnum = 2
+
+    text_len = len(code.text)
+    rodata_len = len(code.rodata)
+    data_len = len(code.data)
+    bss_len = code.bss_size
+    bss_rel = ir_align_up(data_len, 8)
+    rw_memsz = data_len
+    if bss_len > 0 -> rw_memsz = bss_rel + bss_len
+
+    text_rodata_end = code.rodata_off + rodata_len
+
+    # Build .shstrtab and track section indices (needed for .symtab sh_shndx)
+    shstr: u8[] = []
+    x64_b(shstr, 0) # index 0 = ""
+    shdrs: ElfShdrEntry[] = []
+    push(shdrs, ElfShdrEntry(0, ELF_SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    text_idx = len(shdrs)
+    nm_text = elf_append_cstr(shstr, ".text")
+    push(shdrs, ElfShdrEntry(nm_text, ELF_SHT_PROGBITS, (ELF_SHF_ALLOC | ELF_SHF_EXECINSTR) as u64, code.text_vaddr, code.text_off as u64, text_len as u64, 0, 0, 16, 0))
+
+    if rodata_len > 0
+        nm_ro = elf_append_cstr(shstr, ".rodata")
+        push(shdrs, ElfShdrEntry(nm_ro, ELF_SHT_PROGBITS, ELF_SHF_ALLOC as u64, code.rodata_vaddr, code.rodata_off as u64, rodata_len as u64, 0, 0, 8, 0))
+    end
+    data_idx = 0
+    if data_len > 0
+        data_idx = len(shdrs)
+        nm_da = elf_append_cstr(shstr, ".data")
+        push(shdrs, ElfShdrEntry(nm_da, ELF_SHT_PROGBITS, (ELF_SHF_WRITE | ELF_SHF_ALLOC) as u64, code.data_vaddr, code.data_off as u64, data_len as u64, 0, 0, 8, 0))
+    end
+    bss_idx = 0
+    if bss_len > 0
+        bss_idx = len(shdrs)
+        nm_bs = elf_append_cstr(shstr, ".bss")
+        bss_file_off = code.data_off + data_len
+        push(shdrs, ElfShdrEntry(nm_bs, ELF_SHT_NOBITS, (ELF_SHF_WRITE | ELF_SHF_ALLOC) as u64, code.bss_vaddr, bss_file_off as u64, bss_len as u64, 0, 0, 8, 0))
+    end
+
+    # Build .symtab and .strtab for global/exported functions (incl. @export("sym_name") and entry)
+    symtab: u8[] = []
+    strtab: u8[] = []
+    x64_b(strtab, 0) # index 0 = ""
+    elf_emit_sym(symtab, 0, 0, 0, 0, 0) # STN_UNDEF
+    seen: str[] = []
+    hcap = 256
+    need_h = (len(code.syms) + len(code.global_syms) + 16) * 2
+    while hcap < need_h
+        hcap = hcap * 2
+    end
+    htbl: int[] = []
+    hi = 0
+    while hi < hcap
+        push(htbl, 0)
+        hi += 1
+    end
+    func_info = (ELF_STB_GLOBAL << 4) | ELF_STT_FUNC
+    obj_info  = (ELF_STB_GLOBAL << 4) | ELF_STT_OBJECT
+
+    si = 0
+    while si < len(code.syms)
+        sym = code.syms[si]
+        if sym.is_exported
+            sym_v = code.text_vaddr + (sym.off as u64)
+            sym_sz = sym.size as u64
+            if len(sym.export_name) > 0 and elf_hash_add(seen, htbl, sym.export_name)
+                soff = elf_append_cstr(strtab, sym.export_name)
+                elf_emit_sym(symtab, soff, func_info, text_idx, sym_v, sym_sz)
+            end
+            if len(sym.name) > 0 and elf_hash_add(seen, htbl, sym.name)
+                soff = elf_append_cstr(strtab, sym.name)
+                elf_emit_sym(symtab, soff, func_info, text_idx, sym_v, sym_sz)
+            end
+        end
+        si += 1
+    end
+
+    gi = 0
+    while gi < len(code.global_syms)
+        gs = code.global_syms[gi]
+        gsh = data_idx
+        gv = code.data_vaddr + (gs.off as u64)
+        if gs.is_bss
+            gsh = bss_idx
+            gv = code.bss_vaddr + (gs.off as u64)
+        end
+        if gsh > 0 and elf_hash_add(seen, htbl, gs.name)
+            soff = elf_append_cstr(strtab, gs.name)
+            elf_emit_sym(symtab, soff, obj_info, gsh, gv, gs.size as u64)
+        end
+        gi += 1
+    end
+
+    comment: u8[] = []
+    x64_b(comment, 0)
+    _ = elf_append_cstr(comment, "Foolish v2.4.0 (native x86_64) - made by CarMezz (and gemini)")
+
+    nm_comment = elf_append_cstr(shstr, ".comment")
+    nm_symtab  = elf_append_cstr(shstr, ".symtab")
+    nm_strtab  = elf_append_cstr(shstr, ".strtab")
+    nm_shstr   = elf_append_cstr(shstr, ".shstrtab")
+
+    symtab_idx = len(shdrs) + 1
+    strtab_idx = symtab_idx + 1
+    shstr_idx  = symtab_idx + 2
+
+    tail_base = text_rodata_end
+    if code.has_rw_seg -> tail_base = code.data_off + data_len
+    comment_off = tail_base
+    symtab_off  = ir_align_up(comment_off + len(comment), 8)
+    strtab_off  = symtab_off + len(symtab)
+    shstr_off   = strtab_off + len(strtab)
+    shdr_off    = ir_align_up(shstr_off + len(shstr), 8)
+
+    push(shdrs, ElfShdrEntry(nm_comment, ELF_SHT_PROGBITS, (ELF_SHF_MERGE | ELF_SHF_STRINGS) as u64, 0, comment_off as u64, len(comment) as u64, 0, 0, 1, 1))
+    push(shdrs, ElfShdrEntry(nm_symtab,  ELF_SHT_SYMTAB,   0, 0, symtab_off as u64,  len(symtab) as u64,  strtab_idx, 1, 8, 24))
+    push(shdrs, ElfShdrEntry(nm_strtab,  ELF_SHT_STRTAB,   0, 0, strtab_off as u64,  len(strtab) as u64,  0, 0, 1, 0))
+    push(shdrs, ElfShdrEntry(nm_shstr,   ELF_SHT_STRTAB,   0, 0, shstr_off as u64,   len(shstr) as u64,   0, 0, 1, 0))
+
+    # ---- Elf64_Ehdr (64 bytes) ----
+    x64_b(out, 0x7F)
+    x64_b(out, 69)  # 'E'
+    x64_b(out, 76)  # 'L'
+    x64_b(out, 70)  # 'F'
+    x64_b(out, 2)   # ELFCLASS64
+    x64_b(out, 1)   # ELFDATA2LSB
+    x64_b(out, 1)   # EV_CURRENT
+    x64_b(out, 0)   # ELFOSABI_SYSV
+    zi = 0
+    while zi < 8
+        x64_b(out, 0)
+        zi += 1
+    end
+    x64_u16(out, 2)                 # e_type = ET_EXEC
+    x64_u16(out, 62)                # e_machine = EM_X86_64
+    x64_u32(out, 1)                 # e_version = EV_CURRENT
+    x64_u64(out, code.entry_vaddr)  # e_entry
+    x64_u64(out, 64)                # e_phoff
+    x64_u64(out, shdr_off as u64)   # e_shoff
+    x64_u32(out, 0)                 # e_flags
+    x64_u16(out, 64)                # e_ehsize
+    x64_u16(out, 56)                # e_phentsize
+    x64_u16(out, phnum)             # e_phnum
+    x64_u16(out, 64)                # e_shentsize
+    x64_u16(out, len(shdrs))        # e_shnum
+    x64_u16(out, shstr_idx)         # e_shstrndx
+
+    # ---- Elf64_Phdr table (no PT_INTERP!) ----
+    elf_emit_phdr(out, ELF_PT_LOAD, ELF_PF_R | ELF_PF_X, 0, code.base_vaddr, text_rodata_end as u64, text_rodata_end as u64, X64_PAGE_SIZE as u64)
+    if code.has_rw_seg
+        elf_emit_phdr(out, ELF_PT_LOAD, ELF_PF_R | ELF_PF_W, code.data_off as u64, code.data_vaddr, data_len as u64, rw_memsz as u64, X64_PAGE_SIZE as u64)
+    end
+
+    # ---- .text ----
+    while len(out) < code.text_off
+        x64_b(out, 0)
+    end
+    elf_append_bytes(out, code.text)
+
+    # ---- .rodata ----
+    while len(out) < code.rodata_off
+        x64_b(out, 0)
+    end
+    elf_append_bytes(out, code.rodata)
+
+    # ---- .data (page-aligned if RW segment exists) ----
+    if code.has_rw_seg
+        while len(out) < code.data_off
+            x64_b(out, 0)
+        end
+        elf_append_bytes(out, code.data)
+    end
+
+    # ---- .comment (non-alloc metadata, outside PT_LOAD) ----
+    while len(out) < comment_off
+        x64_b(out, 0)
+    end
+    elf_append_bytes(out, comment)
+
+    # ---- .symtab ----
+    while len(out) < symtab_off
+        x64_b(out, 0)
+    end
+    elf_append_bytes(out, symtab)
+
+    # ---- .strtab ----
+    while len(out) < strtab_off
+        x64_b(out, 0)
+    end
+    elf_append_bytes(out, strtab)
+
+    # ---- .shstrtab ----
+    while len(out) < shstr_off
+        x64_b(out, 0)
+    end
+    elf_append_bytes(out, shstr)
+
+    # ---- Elf64_Shdr table ----
+    while len(out) < shdr_off
+        x64_b(out, 0)
+    end
+    sh_i = 0
+    while sh_i < len(shdrs)
+        elf_emit_shdr(out, shdrs[sh_i])
+        sh_i += 1
+    end
+
+    return out
+end
+
+fn elf64_write_exe(path: str, code: X64CodeResult, make_exec: bool, diag: DiagState) -> bool
+    bytes = elf64_build(code)
+    if not write_bytes(path, bytes)
+        diag_error(diag, "", 0, 0, "Failed to write ELF64 binary '{path}'")
+        return false
+    end
+    if make_exec
+        # 0755 = 493 (rwxr-xr-x)
+        _ = chmod(path, 493 as u32)
+    end
+    return true
+end

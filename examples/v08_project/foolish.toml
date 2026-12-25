@@ -1,0 +1,6 @@
+# Sample Foolish v0.8 project configuration
+name = "v08_project"
+entry = "src/main.fooli"
+output = "build/v08_project"
+freestanding = false
+libs = ["m"]

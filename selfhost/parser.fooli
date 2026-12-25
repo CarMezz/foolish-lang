@@ -1,0 +1,2691 @@
+# selfhost/parser.fooli — Recursive-descent parser and module loader for Foolish v1.2a
+
+import "lexer.fooli"
+import "ast.fooli"
+
+const STOP_ELSE: int = 1
+const STOP_CASE: int = 2
+const STOP_CATCH: int = 4
+const STOP_FINALLY: int = 8
+
+struct Parser
+    file: str
+    tokens: Token[]
+    pos: int
+    had_error: bool
+    silent: bool
+    sync_id: int
+    diag: DiagState
+end
+
+struct PlainStrResult
+    val: str
+    ok: bool
+end
+
+struct ParamsResult
+    params: Param[]
+    ok: bool
+end
+
+struct TypeListResult
+    types: TypeNode[]
+    ok: bool
+end
+
+struct ExprListResult
+    exprs: ExprNode[]
+    ok: bool
+end
+
+struct StrListResult
+    items: str[]
+    ok: bool
+end
+
+struct ModuleLoader
+    loaded: str[]
+    loading: str[]
+    diag: DiagState
+end
+
+# ---- Parser Helpers ----
+
+fn p_new(file: str, tokens: Token[], diag: DiagState) -> Parser
+    return Parser(file, tokens, 0, false, false, 0, diag)
+end
+
+fn p_peek(p: Parser) -> Token
+    if p.pos >= len(p.tokens)
+        return p.tokens[len(p.tokens) - 1]
+    end
+    return p.tokens[p.pos]
+end
+
+fn p_peek_n(p: Parser, offset: int) -> Token
+    idx = p.pos + offset
+    if idx >= len(p.tokens)
+        return p.tokens[len(p.tokens) - 1]
+    end
+    return p.tokens[idx]
+end
+
+fn p_advance(p: Parser) -> Token
+    t = p_peek(p)
+    if t.kind != TokKind.Eof
+        p.pos += 1
+    end
+    return t
+end
+
+fn p_check(p: Parser, kind: TokKind) -> bool
+    return p_peek(p).kind == kind
+end
+
+fn p_tok_is_kw(t: Token, kw: str) -> bool
+    return t.kind == TokKind.Ident and t.text == kw
+end
+
+fn p_match(p: Parser, kind: TokKind) -> bool
+    if p_check(p, kind)
+        p_advance(p)
+        return true
+    end
+    return false
+end
+
+fn p_error(p: Parser, line: int, col: int, msg: str)
+    if not p.silent
+        diag_error(p.diag, p.file, line, col, msg)
+    end
+    p.had_error = true
+end
+
+fn p_expect(p: Parser, kind: TokKind, what: str) -> Token
+    t = p_peek(p)
+    if t.kind != kind
+        got = tok_name(t.kind)
+        p_error(p, t.line, t.col, "Expected {what}, got {got}")
+        return null
+    end
+    return p_advance(p)
+end
+
+fn p_skip_newlines(p: Parser)
+    while p_match(p, TokKind.Newline)
+    end
+end
+
+fn p_expect_stmt_end(p: Parser) -> bool
+    t = p_peek(p)
+    if t.kind == TokKind.Newline
+        p_advance(p)
+        return true
+    end
+    if t.kind == TokKind.Eof
+        return true
+    end
+    if t.kind == TokKind.Semi
+        p_error(p, t.line, t.col, "Unexpected ';' (Foolish does not use semicolons)")
+        return false
+    end
+    got = tok_name(t.kind)
+    p_error(p, t.line, t.col, "Expected newline at end of statement, got {got}")
+    return false
+end
+
+fn p_compound_to_bin(k: TokKind) -> TokKind
+    match k
+        case TokKind.PlusEq    -> return TokKind.Plus
+        case TokKind.MinusEq   -> return TokKind.Minus
+        case TokKind.StarEq    -> return TokKind.Star
+        case TokKind.SlashEq   -> return TokKind.Slash
+        case TokKind.PercentEq -> return TokKind.Percent
+        case TokKind.AmpEq     -> return TokKind.Amp
+        case TokKind.PipeEq    -> return TokKind.Pipe
+        case TokKind.CaretEq   -> return TokKind.Caret
+        case TokKind.ShlEq     -> return TokKind.Shl
+        case TokKind.ShrEq     -> return TokKind.Shr
+        else                   -> return TokKind.Eof
+    end
+    return TokKind.Eof
+end
+
+fn p_is_block_stop(p: Parser, stop_flags: int) -> bool
+    if p_check(p, TokKind.Eof) or p_check(p, TokKind.KwEnd) -> return true
+    if (stop_flags & STOP_ELSE) != 0 and p_check(p, TokKind.KwElse) -> return true
+    if (stop_flags & STOP_CASE) != 0 and p_check(p, TokKind.KwCase) -> return true
+    if (stop_flags & STOP_CATCH) != 0 and p_check(p, TokKind.KwCatch) -> return true
+    if (stop_flags & STOP_FINALLY) != 0 and p_tok_is_kw(p_peek(p), "finally") -> return true
+    return false
+end
+
+# ---- String & Interpolation Parsing ----
+
+fn p_skip_nested_string(raw_bytes: u8[], start: int, end_idx: int, multiline: bool) -> int
+    i = start
+    depth = 0
+    while i < end_idx
+        c = raw_bytes[i]
+        if depth == 0
+            if c == '\\'
+                i += 2
+                continue
+            end
+            if c == '{'
+                if i + 1 < end_idx and raw_bytes[i + 1] == '{'
+                    i += 2
+                    continue
+                end
+                depth = 1
+                i += 1
+                continue
+            end
+            if c == '}'
+                if i + 1 < end_idx and raw_bytes[i + 1] == '}'
+                    i += 2
+                    continue
+                end
+                i += 1
+                continue
+            end
+            if multiline
+                if i + 2 < end_idx and c == '"' and raw_bytes[i + 1] == '"' and raw_bytes[i + 2] == '"'
+                    return i + 3
+                end
+                i += 1
+                continue
+            end
+            if c == '"'
+                return i + 1
+            end
+            i += 1
+        else
+            if c == '"'
+                inner_ml = (i + 2 < end_idx and raw_bytes[i + 1] == '"' and raw_bytes[i + 2] == '"')
+                step_n = 1
+                if inner_ml -> step_n = 3
+                next_i = p_skip_nested_string(raw_bytes, i + step_n, end_idx, inner_ml)
+                if next_i < 0 -> return -1
+                i = next_i
+                continue
+            end
+            if c == '{'
+                depth += 1
+            else if c == '}'
+                depth -= 1
+            end
+            i += 1
+        end
+    end
+    return -1
+end
+
+fn p_find_interp_end(raw_bytes: u8[], expr_start: int, end_idx: int) -> int
+    i = expr_start
+    depth = 1
+    while i < end_idx
+        c = raw_bytes[i]
+        if c == '"'
+            inner_ml = (i + 2 < end_idx and raw_bytes[i + 1] == '"' and raw_bytes[i + 2] == '"')
+            step_n = 1
+            if inner_ml -> step_n = 3
+            next_i = p_skip_nested_string(raw_bytes, i + step_n, end_idx, inner_ml)
+            if next_i < 0 -> return -1
+            i = next_i
+            continue
+        end
+        if c == '{'
+            depth += 1
+            i += 1
+            continue
+        end
+        if c == '}'
+            depth -= 1
+            if depth == 0 -> return i
+            i += 1
+            continue
+        end
+        i += 1
+    end
+    return -1
+end
+
+fn p_parse_string_expr(p: Parser, tok: Token) -> ExprNode
+    raw_bytes = lex_str_to_bytes(tok.text)
+    ml = tok.is_multiline
+    delim_len = 1
+    if ml -> delim_len = 3
+    line = tok.line
+    col = tok.col + delim_len
+    lit_line = line
+    lit_col = col
+    i = delim_len
+    end_idx = len(raw_bytes) - delim_len
+
+    parts: StrPart[] = []
+    lit_chunks: str[] = []
+    has_interp = false
+
+    while i < end_idx
+        c = raw_bytes[i]
+        if ml and (c == '\n' or c == '\r')
+            if len(lit_chunks) == 0
+                lit_line = line
+                lit_col = col
+            end
+            push(lit_chunks, "\n")
+            if c == '\r' and i + 1 < end_idx and raw_bytes[i + 1] == '\n'
+                i += 2
+            else
+                i += 1
+            end
+            line += 1
+            col = 1
+            continue
+        end
+
+        if c == '\\'
+            esc_col = col
+            i += 1
+            col += 1
+            if i >= end_idx
+                p_error(p, line, esc_col, "Incomplete escape sequence in string literal")
+                return null
+            end
+            esc = raw_bytes[i]
+            decoded = ""
+            if esc == 'n'
+                decoded = "\n"
+            else if esc == 't'
+                decoded = "\t"
+            else if esc == 'r'
+                decoded = "\r"
+            else if esc == '\\'
+                decoded = "\\"
+            else if esc == '"'
+                decoded = "\""
+            else
+                ec = chr(esc as int)
+                p_error(p, line, esc_col, "Unknown escape sequence '\\{ec}'")
+                return null
+            end
+            if len(lit_chunks) == 0
+                lit_line = line
+                lit_col = esc_col
+            end
+            push(lit_chunks, decoded)
+            i += 1
+            col += 1
+            continue
+        end
+
+        if c == '{'
+            if i + 1 < end_idx and raw_bytes[i + 1] == '{'
+                if len(lit_chunks) == 0
+                    lit_line = line
+                    lit_col = col
+                end
+                push(lit_chunks, "{{")
+                i += 2
+                col += 2
+                continue
+            end
+            if len(lit_chunks) > 0
+                push(parts, StrPart(false, join(lit_chunks, ""), null, lit_line, lit_col))
+                clear(lit_chunks)
+            end
+            brace_line = line
+            brace_col = col
+            expr_start = i + 1
+            expr_col = col + 1
+            close_pos = p_find_interp_end(raw_bytes, expr_start, end_idx)
+            if close_pos < 0
+                p_error(p, brace_line, brace_col, "Unclosed '{{' in string interpolation")
+                return null
+            end
+            sub_bytes: u8[] = []
+            sb_i = expr_start
+            while sb_i < close_pos
+                push(sub_bytes, raw_bytes[sb_i])
+                sb_i += 1
+            end
+            sub_lex = lex_bytes_at(p.diag, p.file, sub_bytes, brace_line, expr_col)
+            if not sub_lex.ok
+                p.had_error = true
+                return null
+            end
+            if len(sub_lex.tokens) == 0 or sub_lex.tokens[0].kind == TokKind.Eof
+                p_error(p, brace_line, brace_col, "Expected expression inside '{{}}' interpolation")
+                return null
+            end
+            sub_p = p_new(p.file, sub_lex.tokens, p.diag)
+            sub_p.silent = p.silent
+            sub_expr = p_parse_expr(sub_p)
+            if sub_expr == null
+                p.had_error = true
+                return null
+            end
+            if not p_check(sub_p, TokKind.Eof)
+                extra = p_peek(sub_p)
+                en = tok_name(extra.kind)
+                p_error(p, extra.line, extra.col, "Unexpected {en} in string interpolation")
+                return null
+            end
+            push(parts, StrPart(true, "", sub_expr, brace_line, expr_col))
+            has_interp = true
+
+            k = i
+            while k <= close_pos
+                kc = raw_bytes[k]
+                if kc == '\r' and k + 1 <= close_pos and raw_bytes[k + 1] == '\n'
+                    k += 2
+                    line += 1
+                    col = 1
+                else if kc == '\n' or kc == '\r'
+                    k += 1
+                    line += 1
+                    col = 1
+                else
+                    k += 1
+                    col += 1
+                end
+            end
+            i = close_pos + 1
+            continue
+        end
+
+        if c == '}'
+            if i + 1 < end_idx and raw_bytes[i + 1] == '}'
+                if len(lit_chunks) == 0
+                    lit_line = line
+                    lit_col = col
+                end
+                push(lit_chunks, "}}")
+                i += 2
+                col += 2
+                continue
+            end
+            p_error(p, line, col, "Unmatched '}}' in string literal (use '}}}}' for a literal brace)")
+            return null
+        end
+
+        if len(lit_chunks) == 0
+            lit_line = line
+            lit_col = col
+        end
+        push(lit_chunks, chr(c as int))
+        i += 1
+        col += 1
+    end
+
+    if len(lit_chunks) > 0 or len(parts) == 0
+        push(parts, StrPart(false, join(lit_chunks, ""), null, lit_line, lit_col))
+    end
+
+    e = ast_new_expr(ExprKind.ExprStr, p.file, tok.line, tok.col)
+    e.str_parts = parts
+    e.has_interp = has_interp
+    return e
+end
+
+fn p_parse_plain_string(p: Parser, what: str) -> PlainStrResult
+    tok = p_expect(p, TokKind.StrLit, what)
+    if tok == null -> return PlainStrResult("", false)
+    se = p_parse_string_expr(p, tok)
+    if se == null -> return PlainStrResult("", false)
+    if se.has_interp
+        p_error(p, tok.line, tok.col, "Interpolation is not allowed in {what}")
+        return PlainStrResult("", false)
+    end
+    if len(se.str_parts) == 0 -> return PlainStrResult("", true)
+    return PlainStrResult(se.str_parts[0].text, true)
+end
+
+fn p_u16_hex4(raw_bytes: u8[], pos: int, end_idx: int) -> int
+    if pos + 4 > end_idx -> return -1
+    v = 0
+    k = 0
+    while k < 4
+        d = lex_hex_val(raw_bytes[pos + k])
+        if d < 0 -> return -1
+        v = (v << 4) | d
+        k += 1
+    end
+    return v
+end
+
+fn p_parse_u16_string_expr(p: Parser, tok: Token) -> ExprNode
+    raw_bytes = lex_str_to_bytes(tok.text)
+    i = 2
+    end_idx = len(raw_bytes) - 1
+    units: u16[] = []
+
+    while i < end_idx
+        c = raw_bytes[i]
+        if c == '\\'
+            i += 1
+            if i >= end_idx
+                p_error(p, tok.line, tok.col, "Unterminated escape in UTF-16 string literal")
+                return null
+            end
+            eb = raw_bytes[i]
+            i += 1
+            if eb == 'n'
+                push(units, '\n' as u16)
+            else if eb == 'r'
+                push(units, '\r' as u16)
+            else if eb == 't'
+                push(units, '\t' as u16)
+            else if eb == '0'
+                push(units, 0 as u16)
+            else if eb == '\\'
+                push(units, '\\' as u16)
+            else if eb == '"'
+                push(units, '"' as u16)
+            else if eb == 'u'
+                hi = p_u16_hex4(raw_bytes, i, end_idx)
+                if hi < 0
+                    p_error(p, tok.line, tok.col, "Invalid '\\uXXXX' escape in UTF-16 string literal")
+                    return null
+                end
+                i += 4
+                if hi >= 0xD800 and hi <= 0xDBFF
+                    if i + 2 > end_idx or raw_bytes[i] != '\\' or raw_bytes[i + 1] != 'u'
+                        p_error(p, tok.line, tok.col, "Missing low surrogate after high '\\u' escape in UTF-16 string")
+                        return null
+                    end
+                    i += 2
+                    lo = p_u16_hex4(raw_bytes, i, end_idx)
+                    if lo < 0xDC00 or lo > 0xDFFF
+                        p_error(p, tok.line, tok.col, "Invalid low surrogate in UTF-16 string literal")
+                        return null
+                    end
+                    i += 4
+                    push(units, hi as u16)
+                    push(units, lo as u16)
+                else if hi >= 0xDC00 and hi <= 0xDFFF
+                    p_error(p, tok.line, tok.col, "Unexpected lone low surrogate in UTF-16 string literal")
+                    return null
+                else
+                    push(units, hi as u16)
+                end
+            else
+                ec = chr(eb as int)
+                p_error(p, tok.line, tok.col, "Unknown escape sequence '\\{ec}' in UTF-16 string literal")
+                return null
+            end
+        else if c < 0x80
+            push(units, c as u16)
+            i += 1
+        else
+            cp = 0
+            need = 0
+            min_cp = 0
+            if (c & 0xE0) == 0xC0
+                cp = (c & 0x1F) as int
+                need = 1
+                min_cp = 0x80
+            else if (c & 0xF0) == 0xE0
+                cp = (c & 0x0F) as int
+                need = 2
+                min_cp = 0x800
+            else if (c & 0xF8) == 0xF0
+                cp = (c & 0x07) as int
+                need = 3
+                min_cp = 0x10000
+            else
+                p_error(p, tok.line, tok.col, "Invalid UTF-8 byte in UTF-16 string literal")
+                return null
+            end
+            if i + 1 + need > end_idx
+                p_error(p, tok.line, tok.col, "Truncated UTF-8 sequence in UTF-16 string literal")
+                return null
+            end
+            k = 1
+            while k <= need
+                cc = raw_bytes[i + k]
+                if (cc & 0xC0) != 0x80
+                    p_error(p, tok.line, tok.col, "Invalid UTF-8 continuation byte in UTF-16 string literal")
+                    return null
+                end
+                cp = (cp << 6) | ((cc & 0x3F) as int)
+                k += 1
+            end
+            i += 1 + need
+            if cp < min_cp or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
+                p_error(p, tok.line, tok.col, "Invalid Unicode code point in UTF-16 string literal")
+                return null
+            end
+            if cp <= 0xFFFF
+                push(units, cp as u16)
+            else
+                v = cp - 0x10000
+                push(units, (0xD800 + (v >> 10)) as u16)
+                push(units, (0xDC00 + (v & 0x3FF)) as u16)
+            end
+        end
+    end
+
+    e = ast_new_expr(ExprKind.ExprU16Str, p.file, tok.line, tok.col)
+    e.u16_units = units
+    return e
+end
+
+# ---- Attributes ----
+
+fn p_is_valid_export_sym(s: str) -> bool
+    slen = len(s)
+    if slen == 0 -> return false
+    b0 = ord(substr(s, 0, 1)) as u8
+    if not lex_is_ident_start(b0) -> return false
+    i = 1
+    while i < slen
+        bi = ord(substr(s, i, 1)) as u8
+        if not lex_is_ident_cont(bi) -> return false
+        i += 1
+    end
+    return true
+end
+
+fn p_parse_attrs(p: Parser, allow_newlines_after: bool) -> AttrInfo
+    attrs = ast_new_attrs()
+    while p_check(p, TokKind.At)
+        at = p_advance(p)
+        if len(attrs.file) == 0
+            attrs.file = p.file
+            attrs.line = at.line
+            attrs.col = at.col
+        end
+        nt = p_expect(p, TokKind.Ident, "attribute name after '@'")
+        if nt == null -> return null
+        aname = nt.text
+
+        if aname == "abi"
+            if attrs.abi != AbiKind.AbiDefault
+                p_error(p, at.line, at.col, "Duplicate '@abi' attribute")
+                return null
+            end
+            if p_expect(p, TokKind.LParen, "'(' after '@abi'") == null -> return null
+            sr = p_parse_plain_string(p, "ABI string (\"ms\" or \"sysv\")")
+            if not sr.ok -> return null
+            if p_expect(p, TokKind.RParen, "')' after '@abi' string") == null -> return null
+            if sr.val == "ms"
+                attrs.abi = AbiKind.AbiMs
+            else if sr.val == "sysv"
+                attrs.abi = AbiKind.AbiSysv
+            else
+                p_error(p, at.line, at.col, "Unknown ABI '{sr.val}' (expected \"ms\" or \"sysv\")")
+                return null
+            end
+        else if aname == "align"
+            if attrs.has_align
+                p_error(p, at.line, at.col, "Duplicate '@align' attribute")
+                return null
+            end
+            if p_expect(p, TokKind.LParen, "'(' after '@align'") == null -> return null
+            ae = p_parse_expr(p)
+            if ae == null -> return null
+            if p_expect(p, TokKind.RParen, "')' after '@align' argument") == null -> return null
+            attrs.align_expr = ae
+            attrs.has_align = true
+        else if aname == "section"
+            if len(attrs.section) > 0
+                p_error(p, at.line, at.col, "Duplicate '@section' attribute")
+                return null
+            end
+            if p_expect(p, TokKind.LParen, "'(' after '@section'") == null -> return null
+            sr = p_parse_plain_string(p, "section name string")
+            if not sr.ok -> return null
+            if p_expect(p, TokKind.RParen, "')' after '@section' string") == null -> return null
+            if len(sr.val) == 0
+                p_error(p, at.line, at.col, "'@section' name cannot be empty")
+                return null
+            end
+            attrs.section = sr.val
+        else if aname == "export"
+            if len(attrs.export_name) > 0
+                p_error(p, at.line, at.col, "Duplicate '@export' attribute")
+                return null
+            end
+            if p_expect(p, TokKind.LParen, "'(' after '@export'") == null -> return null
+            sr = p_parse_plain_string(p, "export symbol string")
+            if not sr.ok -> return null
+            if p_expect(p, TokKind.RParen, "')' after '@export' string") == null -> return null
+            if not p_is_valid_export_sym(sr.val)
+                p_error(p, at.line, at.col, "Invalid '@export' symbol name '{sr.val}'")
+                return null
+            end
+            attrs.export_name = sr.val
+        else if aname == "noreturn"
+            if p_check(p, TokKind.LParen)
+                p_error(p, at.line, at.col, "'@noreturn' does not take arguments")
+                return null
+            end
+            attrs.noreturn = true
+        else if aname == "used"
+            if p_check(p, TokKind.LParen)
+                p_error(p, at.line, at.col, "'@used' does not take arguments")
+                return null
+            end
+            attrs.is_used = true
+        else if aname == "test"
+            if p_check(p, TokKind.LParen)
+                p_error(p, at.line, at.col, "'@test' does not take arguments")
+                return null
+            end
+            attrs.is_test = true
+        else
+            p_error(p, at.line, at.col, "Unknown attribute '@{aname}'")
+            return null
+        end
+
+        if allow_newlines_after
+            p_skip_newlines(p)
+        end
+    end
+    return attrs
+end
+
+# ---- Type Parsing ----
+
+fn p_parse_type_single(p: Parser) -> TypeNode
+    t = p_peek(p)
+    fn_abi = AbiKind.AbiDefault
+
+    if t.kind == TokKind.At
+        ta = p_parse_attrs(p, false)
+        if ta == null -> return null
+        if ta.has_align or len(ta.section) > 0 or len(ta.export_name) > 0 or ta.noreturn or ta.is_used or ta.is_test
+            p_error(p, ta.line, ta.col, "Only '@abi(...)' is allowed on function types")
+            return null
+        end
+        fn_abi = ta.abi
+        t = p_peek(p)
+        if t.kind != TokKind.KwFn
+            p_error(p, t.line, t.col, "Expected 'fn' after '@abi(...)' in type")
+            return null
+        end
+    end
+
+    match t.kind
+        case TokKind.KwInt
+            p_advance(p)
+            return ast_new_type(TypeKind.TyInt)
+        case TokKind.KwI8
+            p_advance(p)
+            return ast_new_type(TypeKind.TyI8)
+        case TokKind.KwI16
+            p_advance(p)
+            return ast_new_type(TypeKind.TyI16)
+        case TokKind.KwI32
+            p_advance(p)
+            return ast_new_type(TypeKind.TyI32)
+        case TokKind.KwU8
+            p_advance(p)
+            return ast_new_type(TypeKind.TyU8)
+        case TokKind.KwU16
+            p_advance(p)
+            return ast_new_type(TypeKind.TyU16)
+        case TokKind.KwU32
+            p_advance(p)
+            return ast_new_type(TypeKind.TyU32)
+        case TokKind.KwU64
+            p_advance(p)
+            return ast_new_type(TypeKind.TyU64)
+        case TokKind.KwFloat
+            p_advance(p)
+            return ast_new_type(TypeKind.TyFloat)
+        case TokKind.KwBool
+            p_advance(p)
+            return ast_new_type(TypeKind.TyBool)
+        case TokKind.KwStr
+            p_advance(p)
+            return ast_new_type(TypeKind.TyStr)
+        case TokKind.KwPtr
+            p_advance(p)
+            return ast_new_type(TypeKind.TyPtr)
+        case TokKind.Star
+            p_advance(p)
+            inner = p_parse_type_single(p)
+            if inner == null -> return null
+            return ast_new_type_tptr(inner)
+        case TokKind.KwFn
+            p_advance(p)
+            if p_expect(p, TokKind.LParen, "'(' after 'fn' in function type") == null -> return null
+            params: TypeNode[] = []
+            if not p_check(p, TokKind.RParen)
+                while true
+                    pt = p_parse_type(p)
+                    if pt == null -> return null
+                    push(params, pt)
+                    if not p_match(p, TokKind.Comma) -> break
+                end
+            end
+            if p_expect(p, TokKind.RParen, "')' after function type parameters") == null -> return null
+            ret_t = ast_new_type(TypeKind.TyNone)
+            if p_match(p, TokKind.Arrow)
+                ret_t = p_parse_type(p)
+                if ret_t == null -> return null
+            end
+            return ast_new_type_fn(params, ret_t, fn_abi)
+        case TokKind.LParen
+            p_advance(p)
+            elems: TypeNode[] = []
+            if not p_check(p, TokKind.RParen)
+                while true
+                    et = p_parse_type(p)
+                    if et == null -> return null
+                    push(elems, et)
+                    if not p_match(p, TokKind.Comma) -> break
+                end
+            end
+            if p_expect(p, TokKind.RParen, "')' to close tuple type") == null -> return null
+            ecnt = len(elems)
+            if ecnt < 2 or ecnt > 8
+                p_error(p, t.line, t.col, "Tuple type must have between 2 and 8 elements, got {ecnt}")
+                return null
+            end
+            return ast_new_type_tuple(elems)
+        case TokKind.LBracket
+            p_advance(p)
+            elem = p_parse_type(p)
+            if elem == null -> return null
+            if p_expect(p, TokKind.Semi, "';' in fixed array type [T; N]") == null -> return null
+            len_expr = p_parse_expr(p)
+            if len_expr == null -> return null
+            if p_expect(p, TokKind.RBracket, "']' to close fixed array type [T; N]") == null -> return null
+            return ast_new_type_fixed_arr(elem, len_expr)
+        case TokKind.KwMap
+            p_advance(p)
+            if p_expect(p, TokKind.LBracket, "'[' after 'map'") == null -> return null
+            kt = p_parse_type(p)
+            if kt == null -> return null
+            if p_expect(p, TokKind.Comma, "',' between map key and value types") == null -> return null
+            vt = p_parse_type(p)
+            if vt == null -> return null
+            if p_expect(p, TokKind.RBracket, "']' after map value type") == null -> return null
+            return ast_new_type_map(kt, vt)
+        case TokKind.Ident
+            p_advance(p)
+            base = ast_new_type_named(TypeKind.TyStruct, t.text)
+            if p_check(p, TokKind.LBracket) and p_peek_n(p, 1).kind != TokKind.RBracket
+                p_advance(p)
+                targs: TypeNode[] = []
+                if p_check(p, TokKind.RBracket)
+                    nt = p_peek(p)
+                    p_error(p, nt.line, nt.col, "Expected type argument in '[...]'")
+                    return null
+                end
+                while true
+                    ta = p_parse_type(p)
+                    if ta == null -> return null
+                    push(targs, ta)
+                    if not p_match(p, TokKind.Comma) -> break
+                end
+                if p_expect(p, TokKind.RBracket, "']' after generic type arguments") == null -> return null
+                base.type_args = targs
+            end
+            return base
+        else
+            got = tok_name(t.kind)
+            p_error(p, t.line, t.col, "Expected type name, got {got}")
+            return null
+    end
+    return null
+end
+
+fn p_parse_type(p: Parser) -> TypeNode
+    base = p_parse_type_single(p)
+    if base == null -> return null
+    while p_match(p, TokKind.LBracket)
+        if p_expect(p, TokKind.RBracket, "']' in list type") == null -> return null
+        base = ast_new_type_list(base)
+    end
+    return base
+end
+
+# ---- Expression Parsing ----
+
+fn p_parse_arg_list(p: Parser) -> ExprListResult
+    args: ExprNode[] = []
+    if not p_check(p, TokKind.RParen)
+        while true
+            arg = p_parse_expr(p)
+            if arg == null -> return ExprListResult(args, false)
+            push(args, arg)
+            if not p_match(p, TokKind.Comma) -> break
+        end
+    end
+    if p_expect(p, TokKind.RParen, "')' after argument list") == null
+        return ExprListResult(args, false)
+    end
+    return ExprListResult(args, true)
+end
+
+fn p_parse_param_list(p: Parser) -> ParamsResult
+    params: Param[] = []
+    if not p_check(p, TokKind.RParen)
+        while true
+            pname = p_expect(p, TokKind.Ident, "parameter name")
+            if pname == null -> return ParamsResult(params, false)
+            if p_expect(p, TokKind.Colon, "':' after parameter name") == null -> return ParamsResult(params, false)
+            ptype = p_parse_type(p)
+            if ptype == null -> return ParamsResult(params, false)
+            push(params, Param(pname.text, ptype, pname.line, pname.col))
+            if not p_match(p, TokKind.Comma) -> break
+        end
+    end
+    if p_expect(p, TokKind.RParen, "')' after parameter list") == null
+        return ParamsResult(params, false)
+    end
+    return ParamsResult(params, true)
+end
+
+fn p_try_parse_generic_call(p: Parser) -> TypeListResult
+    empty: TypeNode[] = []
+    if not p_check(p, TokKind.LBracket) -> return TypeListResult(empty, false)
+    saved_pos = p.pos
+    saved_err = p.had_error
+    saved_silent = p.silent
+    p.silent = true
+
+    p_advance(p)
+    targs: TypeNode[] = []
+    matched = true
+    if p_check(p, TokKind.RBracket)
+        matched = false
+    else
+        while true
+            ta = p_parse_type(p)
+            if ta == null
+                matched = false
+                break
+            end
+            push(targs, ta)
+            if not p_match(p, TokKind.Comma) -> break
+        end
+    end
+    if matched and p_match(p, TokKind.RBracket) and p_check(p, TokKind.LParen)
+        p.silent = saved_silent
+        p.had_error = saved_err
+        return TypeListResult(targs, true)
+    end
+    p.pos = saved_pos
+    p.had_error = saved_err
+    p.silent = saved_silent
+    return TypeListResult(empty, false)
+end
+
+fn p_parse_primary(p: Parser) -> ExprNode
+    t = p_peek(p)
+    match t.kind
+        case TokKind.IntLit
+            p_advance(p)
+            e = ast_new_expr(ExprKind.ExprInt, p.file, t.line, t.col)
+            e.int_val = t.int_val
+            e.u64_val = t.u64_val
+            e.is_u64 = t.is_u64
+            e.is_char = t.is_char
+            return e
+        case TokKind.FloatLit
+            p_advance(p)
+            e = ast_new_expr(ExprKind.ExprFloat, p.file, t.line, t.col)
+            e.float_val = t.float_val
+            return e
+        case TokKind.KwNull
+            p_advance(p)
+            return ast_new_expr(ExprKind.ExprNull, p.file, t.line, t.col)
+        case TokKind.KwTrue
+            p_advance(p)
+            e = ast_new_expr(ExprKind.ExprBool, p.file, t.line, t.col)
+            e.bool_val = true
+            return e
+        case TokKind.KwFalse
+            p_advance(p)
+            e = ast_new_expr(ExprKind.ExprBool, p.file, t.line, t.col)
+            e.bool_val = false
+            return e
+        case TokKind.StrLit
+            p_advance(p)
+            return p_parse_string_expr(p, t)
+        case TokKind.U16StrLit
+            p_advance(p)
+            return p_parse_u16_string_expr(p, t)
+        case TokKind.KwFn
+            p_advance(p)
+            if p_expect(p, TokKind.LParen, "'(' after 'fn' in lambda expression") == null -> return null
+            pr = p_parse_param_list(p)
+            if not pr.ok -> return null
+            ret_t = ast_new_type(TypeKind.TyNone)
+            if p_match(p, TokKind.Arrow)
+                ret_t = p_parse_type(p)
+                if ret_t == null -> return null
+            end
+            e = ast_new_expr(ExprKind.ExprLambda, p.file, t.line, t.col)
+            e.lambda_params = pr.params
+            e.lambda_ret = ret_t
+            if p_match(p, TokKind.Eq)
+                eq_tok = p_peek(p)
+                if ret_t.kind == TypeKind.TyNone
+                    p_error(p, eq_tok.line, eq_tok.col, "Short lambda form '= <expr>' requires a return type (-> type)")
+                    return null
+                end
+                bexpr = p_parse_expr(p)
+                if bexpr == null -> return null
+                rs = ast_new_stmt(StmtKind.StmtReturn, p.file, bexpr.line, bexpr.col)
+                rs.expr_a = bexpr
+                push(e.body, rs)
+            else
+                if p_expect(p, TokKind.Newline, "newline or '=' after lambda header") == null -> return null
+                if not p_parse_block(p, e.body, 0) -> return null
+                if p_expect(p, TokKind.KwEnd, "'end' to close lambda body") == null -> return null
+            end
+            return e
+        case TokKind.KwZone
+            p_advance(p)
+            if p_expect(p, TokKind.Newline, "newline after 'zone'") == null -> return null
+            e = ast_new_expr(ExprKind.ExprZone, p.file, t.line, t.col)
+            if not p_parse_block(p, e.body, 0) -> return null
+            if p_expect(p, TokKind.KwEnd, "'end' to close 'zone' expression") == null -> return null
+            return e
+        case TokKind.Ident
+            p_advance(p)
+            name = t.text
+            if name == "sizeof" and p_match(p, TokKind.LParen)
+                tt = p_parse_type(p)
+                if tt == null -> return null
+                if p_expect(p, TokKind.RParen, "')' after type in 'sizeof'") == null -> return null
+                e = ast_new_expr(ExprKind.ExprSizeof, p.file, t.line, t.col)
+                e.target_type = tt
+                return e
+            end
+            if p_match(p, TokKind.LParen)
+                ar = p_parse_arg_list(p)
+                if not ar.ok -> return null
+                e = ast_new_expr(ExprKind.ExprCall, p.file, t.line, t.col)
+                e.call_name = name
+                e.args = ar.exprs
+                return e
+            end
+            gr = p_try_parse_generic_call(p)
+            if gr.ok
+                p_advance(p)
+                ar = p_parse_arg_list(p)
+                if not ar.ok -> return null
+                e = ast_new_expr(ExprKind.ExprCall, p.file, t.line, t.col)
+                e.call_name = name
+                e.type_args = gr.types
+                e.args = ar.exprs
+                return e
+            end
+            e = ast_new_expr(ExprKind.ExprIdent, p.file, t.line, t.col)
+            e.ident = name
+            return e
+        case TokKind.LBracket
+            p_advance(p)
+            items: ExprNode[] = []
+            if not p_check(p, TokKind.RBracket)
+                while true
+                    item = p_parse_expr(p)
+                    if item == null -> return null
+                    push(items, item)
+                    if not p_match(p, TokKind.Comma) -> break
+                end
+            end
+            if p_expect(p, TokKind.RBracket, "']' to close list literal") == null -> return null
+            e = ast_new_expr(ExprKind.ExprList, p.file, t.line, t.col)
+            e.items = items
+            return e
+        case TokKind.LParen
+            p_advance(p)
+            first = p_parse_expr(p)
+            if first == null -> return null
+            if p_match(p, TokKind.Comma)
+                items: ExprNode[] = []
+                push(items, first)
+                while true
+                    item = p_parse_expr(p)
+                    if item == null -> return null
+                    push(items, item)
+                    if not p_match(p, TokKind.Comma) -> break
+                end
+                if p_expect(p, TokKind.RParen, "')' to close tuple literal") == null -> return null
+                cnt = len(items)
+                if cnt > 8
+                    p_error(p, t.line, t.col, "Tuple literal supports at most 8 elements, got {cnt}")
+                    return null
+                end
+                e = ast_new_expr(ExprKind.ExprTuple, p.file, t.line, t.col)
+                e.items = items
+                return e
+            end
+            if p_expect(p, TokKind.RParen, "')'") == null -> return null
+            return first
+        else
+            got = tok_name(t.kind)
+            p_error(p, t.line, t.col, "Expected expression, got {got}")
+            return null
+    end
+    return null
+end
+
+fn p_parse_postfix(p: Parser) -> ExprNode
+    e = p_parse_primary(p)
+    if e == null -> return null
+    while true
+        if p_check(p, TokKind.LBracket)
+            lb = p_advance(p)
+            idx = p_parse_expr(p)
+            if idx == null -> return null
+            if p_expect(p, TokKind.RBracket, "']' after index expression") == null -> return null
+            node = ast_new_expr(ExprKind.ExprIndex, p.file, lb.line, lb.col)
+            node.left = e
+            node.right = idx
+            e = node
+        else if p_check(p, TokKind.LParen)
+            lp = p_advance(p)
+            ar = p_parse_arg_list(p)
+            if not ar.ok -> return null
+            node = ast_new_expr(ExprKind.ExprCallExpr, p.file, lp.line, lp.col)
+            node.left = e
+            node.args = ar.exprs
+            e = node
+        else if p_check(p, TokKind.Dot)
+            dot = p_advance(p)
+            nt = p_peek(p)
+            is_tup_idx = false
+            if nt.kind == TokKind.IntLit and not nt.is_char and not nt.is_u64
+                if not (starts_with(nt.text, "0x") or starts_with(nt.text, "0X") or starts_with(nt.text, "0b") or starts_with(nt.text, "0B"))
+                    is_tup_idx = true
+                end
+            end
+            if is_tup_idx
+                it = p_advance(p)
+                node = ast_new_expr(ExprKind.ExprField, p.file, dot.line, dot.col)
+                node.left = e
+                node.ident = to_str(it.int_val)
+                e = node
+            else
+                id = p_expect(p, TokKind.Ident, "field, tuple index, or method name after '.'")
+                if id == null -> return null
+                if p_match(p, TokKind.LParen)
+                    ar = p_parse_arg_list(p)
+                    if not ar.ok -> return null
+                    node = ast_new_expr(ExprKind.ExprMethodCall, p.file, dot.line, dot.col)
+                    node.left = e
+                    node.call_name = id.text
+                    node.args = ar.exprs
+                    e = node
+                else
+                    node = ast_new_expr(ExprKind.ExprField, p.file, dot.line, dot.col)
+                    node.left = e
+                    node.ident = id.text
+                    e = node
+                end
+            end
+        else
+            break
+        end
+    end
+    return e
+end
+
+fn p_parse_unary_num(p: Parser) -> ExprNode
+    if p_check(p, TokKind.Minus) or p_check(p, TokKind.Tilde) or p_check(p, TokKind.Star)
+        op = p_advance(p)
+        operand = p_parse_unary_num(p)
+        if operand == null -> return null
+        e = ast_new_expr(ExprKind.ExprUnary, p.file, op.line, op.col)
+        e.op = op.kind
+        e.left = operand
+        return e
+    end
+    return p_parse_postfix(p)
+end
+
+fn p_parse_cast(p: Parser) -> ExprNode
+    e = p_parse_unary_num(p)
+    if e == null -> return null
+    while p_check(p, TokKind.KwAs)
+        as_tok = p_advance(p)
+        tt = p_parse_type(p)
+        if tt == null -> return null
+        node = ast_new_expr(ExprKind.ExprCast, p.file, as_tok.line, as_tok.col)
+        node.left = e
+        node.target_type = tt
+        e = node
+    end
+    return e
+end
+
+fn p_parse_mul(p: Parser) -> ExprNode
+    left = p_parse_cast(p)
+    if left == null -> return null
+    while p_check(p, TokKind.Star) or p_check(p, TokKind.Slash) or p_check(p, TokKind.Percent)
+        op = p_advance(p)
+        right = p_parse_cast(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+fn p_parse_add(p: Parser) -> ExprNode
+    left = p_parse_mul(p)
+    if left == null -> return null
+    while p_check(p, TokKind.Plus) or p_check(p, TokKind.Minus)
+        op = p_advance(p)
+        right = p_parse_mul(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+fn p_parse_shift(p: Parser) -> ExprNode
+    left = p_parse_add(p)
+    if left == null -> return null
+    while p_check(p, TokKind.Shl) or p_check(p, TokKind.Shr)
+        op = p_advance(p)
+        right = p_parse_add(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+fn p_parse_bitand(p: Parser) -> ExprNode
+    left = p_parse_shift(p)
+    if left == null -> return null
+    while p_check(p, TokKind.Amp)
+        op = p_advance(p)
+        right = p_parse_shift(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+fn p_parse_bitxor(p: Parser) -> ExprNode
+    left = p_parse_bitand(p)
+    if left == null -> return null
+    while p_check(p, TokKind.Caret)
+        op = p_advance(p)
+        right = p_parse_bitand(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+fn p_parse_bitor(p: Parser) -> ExprNode
+    left = p_parse_bitxor(p)
+    if left == null -> return null
+    while p_check(p, TokKind.Pipe)
+        op = p_advance(p)
+        right = p_parse_bitxor(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+fn p_parse_cmp(p: Parser) -> ExprNode
+    left = p_parse_bitor(p)
+    if left == null -> return null
+    while p_check(p, TokKind.EqEq) or p_check(p, TokKind.Neq) or p_check(p, TokKind.Lt) or p_check(p, TokKind.Le) or p_check(p, TokKind.Gt) or p_check(p, TokKind.Ge) or p_tok_is_kw(p_peek(p), "is")
+        if p_tok_is_kw(p_peek(p), "is")
+            op = p_advance(p)
+            tt = p_parse_type(p)
+            if tt == null -> return null
+            ise = ast_new_expr(ExprKind.ExprIs, p.file, op.line, op.col)
+            ise.left = left
+            ise.target_type = tt
+            left = ise
+        else
+            op = p_advance(p)
+            right = p_parse_bitor(p)
+            if right == null -> return null
+            bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+            bin.op = op.kind
+            bin.left = left
+            bin.right = right
+            left = bin
+        end
+    end
+    return left
+end
+
+fn p_parse_not(p: Parser) -> ExprNode
+    if p_check(p, TokKind.KwNot)
+        op = p_advance(p)
+        operand = p_parse_not(p)
+        if operand == null -> return null
+        e = ast_new_expr(ExprKind.ExprUnary, p.file, op.line, op.col)
+        e.op = TokKind.KwNot
+        e.left = operand
+        return e
+    end
+    return p_parse_cmp(p)
+end
+
+fn p_parse_and(p: Parser) -> ExprNode
+    left = p_parse_not(p)
+    if left == null -> return null
+    while p_check(p, TokKind.KwAnd)
+        op = p_advance(p)
+        right = p_parse_not(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+fn p_parse_expr(p: Parser) -> ExprNode
+    left = p_parse_and(p)
+    if left == null -> return null
+    while p_check(p, TokKind.KwOr)
+        op = p_advance(p)
+        right = p_parse_and(p)
+        if right == null -> return null
+        bin = ast_new_expr(ExprKind.ExprBinary, p.file, op.line, op.col)
+        bin.op = op.kind
+        bin.left = left
+        bin.right = right
+        left = bin
+    end
+    return left
+end
+
+# ---- Statement Parsing ----
+
+fn p_parse_if_stmt(p: Parser, allow_block: bool) -> StmtNode
+    if_tok = p_advance(p)
+    cond = p_parse_expr(p)
+    if cond == null -> return null
+
+    if p_match(p, TokKind.Arrow)
+        inline_s = p_parse_simple_stmt(p, true)
+        if inline_s == null -> return null
+        s = ast_new_stmt(StmtKind.StmtIf, p.file, if_tok.line, if_tok.col)
+        b_body: StmtNode[] = []
+        push(b_body, inline_s)
+        push(s.branches, IfBranch(cond, b_body, if_tok.line, if_tok.col))
+        s.has_else = false
+        return s
+    end
+
+    if not allow_block
+        t = p_peek(p)
+        p_error(p, t.line, t.col, "Expected '->' for inline 'if' statement")
+        return null
+    end
+
+    if p_expect(p, TokKind.Newline, "newline or '->' after 'if' condition") == null -> return null
+
+    s = ast_new_stmt(StmtKind.StmtIf, p.file, if_tok.line, if_tok.col)
+    first_body: StmtNode[] = []
+    if not p_parse_block(p, first_body, STOP_ELSE) -> return null
+    push(s.branches, IfBranch(cond, first_body, if_tok.line, if_tok.col))
+
+    while p_check(p, TokKind.KwElse)
+        p_advance(p)
+        if p_check(p, TokKind.KwIf)
+            elif_tok = p_advance(p)
+            elif_cond = p_parse_expr(p)
+            if elif_cond == null -> return null
+            if p_expect(p, TokKind.Newline, "newline after 'else if' condition") == null -> return null
+            elif_body: StmtNode[] = []
+            if not p_parse_block(p, elif_body, STOP_ELSE) -> return null
+            push(s.branches, IfBranch(elif_cond, elif_body, elif_tok.line, elif_tok.col))
+        else
+            if p_expect(p, TokKind.Newline, "newline or 'if' after 'else'") == null -> return null
+            s.has_else = true
+            if not p_parse_block(p, s.body_a, 0) -> return null
+            break
+        end
+    end
+
+    if p_expect(p, TokKind.KwEnd, "'end' to close 'if' block") == null -> return null
+    return s
+end
+
+fn p_parse_simple_stmt(p: Parser, allow_short_if: bool) -> StmtNode
+    t = p_peek(p)
+
+    if t.kind == TokKind.Semi
+        p_error(p, t.line, t.col, "Unexpected ';' (Foolish does not use semicolons)")
+        return null
+    end
+
+    if t.kind == TokKind.KwDefer
+        p_advance(p)
+        dt = p_peek(p)
+        if dt.kind == TokKind.KwReturn or dt.kind == TokKind.KwBreak or dt.kind == TokKind.KwContinue or dt.kind == TokKind.KwGoto or dt.kind == TokKind.KwStop or dt.kind == TokKind.KwThrow or dt.kind == TokKind.KwDefer or dt.kind == TokKind.KwAsk or dt.kind == TokKind.KwKeep
+            dn = tok_name(dt.kind)
+            p_error(p, dt.line, dt.col, "{dn} is not allowed inside 'defer'")
+            return null
+        end
+        inner = p_parse_simple_stmt(p, true)
+        if inner == null -> return null
+        s = ast_new_stmt(StmtKind.StmtDefer, p.file, t.line, t.col)
+        s.inner_stmt = inner
+        return s
+    end
+
+    if t.kind == TokKind.KwAsm
+        p_advance(p)
+        if p_match(p, TokKind.LParen)
+            ir = p_parse_plain_string(p, "asm template string after 'asm('")
+            if not ir.ok -> return null
+            ops: AsmOperand[] = []
+            clobs: str[] = []
+            while p_match(p, TokKind.Comma)
+                kt = p_peek(p)
+                kw = ""
+                if kt.kind == TokKind.KwIn
+                    p_advance(p)
+                    kw = "in"
+                else
+                    id = p_expect(p, TokKind.Ident, "out, inout, in, or clobber in asm(...)")
+                    if id == null -> return null
+                    kw = id.text
+                    kt = id
+                end
+                if p_expect(p, TokKind.LParen, "'(' after asm operand specifier") == null -> return null
+                if kw == "clobber"
+                    cr = p_parse_plain_string(p, "clobber string")
+                    if not cr.ok -> return null
+                    if p_expect(p, TokKind.RParen, "')' after clobber string") == null -> return null
+                    push(clobs, cr.val)
+                else if kw == "out" or kw == "inout" or kw == "in"
+                    okind = AsmOpKind.AsmOpIn
+                    if kw == "out"
+                        okind = AsmOpKind.AsmOpOut
+                    else if kw == "inout"
+                        okind = AsmOpKind.AsmOpInout
+                    end
+                    con = p_parse_plain_string(p, "constraint string in asm operand")
+                    if not con.ok -> return null
+                    if p_expect(p, TokKind.Comma, "',' after constraint string") == null -> return null
+                    ex = p_parse_expr(p)
+                    if ex == null -> return null
+                    if p_expect(p, TokKind.RParen, "')' after asm operand") == null -> return null
+                    push(ops, AsmOperand(okind, con.val, ex))
+                else
+                    p_error(p, kt.line, kt.col, "Unknown asm specifier '{kw}' (expected out, inout, in, or clobber)")
+                    return null
+                end
+            end
+            if p_expect(p, TokKind.RParen, "')' to close asm(...)") == null -> return null
+            s = ast_new_stmt(StmtKind.StmtAsm, p.file, t.line, t.col)
+            s.asm_instr = ir.val
+            s.asm_operands = ops
+            s.asm_clobbers = clobs
+            s.asm_extended = true
+            return s
+        end
+        sr = p_parse_plain_string(p, "string instruction after 'asm'")
+        if not sr.ok -> return null
+        s = ast_new_stmt(StmtKind.StmtAsm, p.file, t.line, t.col)
+        s.asm_instr = sr.val
+        return s
+    end
+
+    if t.kind == TokKind.KwKeep
+        p_advance(p)
+        val = p_parse_expr(p)
+        if val == null -> return null
+        s = ast_new_stmt(StmtKind.StmtKeep, p.file, t.line, t.col)
+        s.expr_a = val
+        return s
+    end
+
+    if t.kind == TokKind.KwAssert
+        p_advance(p)
+        cond = p_parse_expr(p)
+        if cond == null -> return null
+        msg_e: ExprNode = null
+        if p_match(p, TokKind.Comma)
+            msg_e = p_parse_expr(p)
+            if msg_e == null -> return null
+        end
+        s = ast_new_stmt(StmtKind.StmtAssert, p.file, t.line, t.col)
+        s.expr_a = cond
+        s.expr_b = msg_e
+        return s
+    end
+
+    if p_tok_is_kw(t, "static_assert")
+        p_advance(p)
+        cond = p_parse_expr(p)
+        if cond == null -> return null
+        s = ast_new_stmt(StmtKind.StmtStaticAssert, p.file, t.line, t.col)
+        s.expr_a = cond
+        if p_match(p, TokKind.Comma)
+            mr = p_parse_plain_string(p, "message string in 'static_assert'")
+            if not mr.ok -> return null
+            s.msg_str = mr.val
+            s.has_msg = true
+        end
+        return s
+    end
+
+    if t.kind == TokKind.KwShow
+        p_advance(p)
+        val = p_parse_expr(p)
+        if val == null -> return null
+        s = ast_new_stmt(StmtKind.StmtShow, p.file, t.line, t.col)
+        s.expr_a = val
+        return s
+    end
+
+    if t.kind == TokKind.KwAsk
+        p_advance(p)
+        id = p_expect(p, TokKind.Ident, "variable name after 'ask'")
+        if id == null -> return null
+        s = ast_new_stmt(StmtKind.StmtAsk, p.file, t.line, t.col)
+        s.name = id.text
+        return s
+    end
+
+    if t.kind == TokKind.KwGoto
+        p_advance(p)
+        id = p_expect(p, TokKind.Ident, "label name after 'goto'")
+        if id == null -> return null
+        s = ast_new_stmt(StmtKind.StmtGoto, p.file, t.line, t.col)
+        s.name = id.text
+        return s
+    end
+
+    if t.kind == TokKind.KwStop
+        p_advance(p)
+        return ast_new_stmt(StmtKind.StmtStop, p.file, t.line, t.col)
+    end
+
+    if t.kind == TokKind.KwBreak
+        p_advance(p)
+        return ast_new_stmt(StmtKind.StmtBreak, p.file, t.line, t.col)
+    end
+
+    if t.kind == TokKind.KwContinue
+        p_advance(p)
+        return ast_new_stmt(StmtKind.StmtContinue, p.file, t.line, t.col)
+    end
+
+    if t.kind == TokKind.KwThrow
+        p_advance(p)
+        val = p_parse_expr(p)
+        if val == null -> return null
+        s = ast_new_stmt(StmtKind.StmtThrow, p.file, t.line, t.col)
+        s.expr_a = val
+        return s
+    end
+
+    if t.kind == TokKind.KwReturn
+        p_advance(p)
+        s = ast_new_stmt(StmtKind.StmtReturn, p.file, t.line, t.col)
+        if not p_check(p, TokKind.Newline) and not p_check(p, TokKind.Eof)
+            val = p_parse_expr(p)
+            if val == null -> return null
+            s.expr_a = val
+        end
+        return s
+    end
+
+    if t.kind == TokKind.KwIf and allow_short_if
+        return p_parse_if_stmt(p, false)
+    end
+
+    if t.kind == TokKind.Ident
+        nxt = p_peek_n(p, 1)
+        if nxt.kind == TokKind.Comma
+            names: str[] = []
+            nlines: int[] = []
+            ncols: int[] = []
+            while true
+                nt = p_expect(p, TokKind.Ident, "variable name or '_' in tuple unpack")
+                if nt == null -> return null
+                push(names, nt.text)
+                push(nlines, nt.line)
+                push(ncols, nt.col)
+                if not p_match(p, TokKind.Comma) -> break
+            end
+            cnt = len(names)
+            if cnt < 2 or cnt > 8
+                p_error(p, t.line, t.col, "Tuple unpack must have between 2 and 8 targets, got {cnt}")
+                return null
+            end
+            if p_expect(p, TokKind.Eq, "'=' in tuple unpack assignment") == null -> return null
+            val = p_parse_expr(p)
+            if val == null -> return null
+            s = ast_new_stmt(StmtKind.StmtTupleUnpack, p.file, t.line, t.col)
+            s.names = names
+            s.name_lines = nlines
+            s.name_cols = ncols
+            s.expr_a = val
+            return s
+        end
+
+        if nxt.kind == TokKind.Colon
+            p_advance(p)
+            p_advance(p)
+            dt = p_parse_type(p)
+            if dt == null -> return null
+            init: ExprNode = null
+            if p_match(p, TokKind.Eq)
+                init = p_parse_expr(p)
+                if init == null -> return null
+            end
+            s = ast_new_stmt(StmtKind.StmtVarDecl, p.file, t.line, t.col)
+            s.name = t.text
+            s.ann_type = dt
+            s.expr_a = init
+            return s
+        end
+
+        if nxt.kind == TokKind.Eq
+            p_advance(p)
+            p_advance(p)
+            val = p_parse_expr(p)
+            if val == null -> return null
+            s = ast_new_stmt(StmtKind.StmtAssign, p.file, t.line, t.col)
+            s.name = t.text
+            s.expr_a = val
+            return s
+        end
+
+        cop = p_compound_to_bin(nxt.kind)
+        if cop != TokKind.Eof
+            p_advance(p)
+            p_advance(p)
+            val = p_parse_expr(p)
+            if val == null -> return null
+            tgt = ast_new_expr(ExprKind.ExprIdent, p.file, t.line, t.col)
+            tgt.ident = t.text
+            s = ast_new_stmt(StmtKind.StmtCompoundAssign, p.file, nxt.line, nxt.col)
+            s.expr_a = tgt
+            s.op = cop
+            s.expr_b = val
+            return s
+        end
+
+        lhs = p_parse_postfix(p)
+        if lhs == null -> return null
+        lcop = p_compound_to_bin(p_peek(p).kind)
+        if lcop != TokKind.Eof
+            ot = p_advance(p)
+            if lhs.kind != ExprKind.ExprField and lhs.kind != ExprKind.ExprIndex
+                p_error(p, lhs.line, lhs.col, "Invalid compound assignment target")
+                return null
+            end
+            val = p_parse_expr(p)
+            if val == null -> return null
+            s = ast_new_stmt(StmtKind.StmtCompoundAssign, p.file, ot.line, ot.col)
+            s.expr_a = lhs
+            s.op = lcop
+            s.expr_b = val
+            return s
+        end
+        if p_match(p, TokKind.Eq)
+            if lhs.kind != ExprKind.ExprField and lhs.kind != ExprKind.ExprIndex
+                p_error(p, lhs.line, lhs.col, "Invalid assignment target")
+                return null
+            end
+            val = p_parse_expr(p)
+            if val == null -> return null
+            s = ast_new_stmt(StmtKind.StmtLvalueAssign, p.file, t.line, t.col)
+            s.expr_a = lhs
+            s.expr_b = val
+            return s
+        end
+        if lhs.kind != ExprKind.ExprCall and lhs.kind != ExprKind.ExprMethodCall and lhs.kind != ExprKind.ExprCallExpr
+            p_error(p, lhs.line, lhs.col, "Expected statement (assignment, declaration, or call)")
+            return null
+        end
+        s = ast_new_stmt(StmtKind.StmtExpr, p.file, t.line, t.col)
+        s.expr_a = lhs
+        return s
+    end
+
+    if t.kind == TokKind.Star or t.kind == TokKind.LParen
+        lhs: ExprNode = null
+        if t.kind == TokKind.Star
+            lhs = p_parse_unary_num(p)
+        else
+            lhs = p_parse_postfix(p)
+        end
+        if lhs == null -> return null
+        is_lval = (lhs.kind == ExprKind.ExprField or lhs.kind == ExprKind.ExprIndex or (lhs.kind == ExprKind.ExprUnary and lhs.op == TokKind.Star))
+        cop = p_compound_to_bin(p_peek(p).kind)
+        if cop != TokKind.Eof
+            ot = p_advance(p)
+            if not is_lval
+                p_error(p, lhs.line, lhs.col, "Invalid compound assignment target")
+                return null
+            end
+            val = p_parse_expr(p)
+            if val == null -> return null
+            s = ast_new_stmt(StmtKind.StmtCompoundAssign, p.file, ot.line, ot.col)
+            s.expr_a = lhs
+            s.op = cop
+            s.expr_b = val
+            return s
+        end
+        if p_match(p, TokKind.Eq)
+            if not is_lval
+                p_error(p, lhs.line, lhs.col, "Invalid assignment target")
+                return null
+            end
+            val = p_parse_expr(p)
+            if val == null -> return null
+            s = ast_new_stmt(StmtKind.StmtLvalueAssign, p.file, t.line, t.col)
+            s.expr_a = lhs
+            s.expr_b = val
+            return s
+        end
+        if lhs.kind == ExprKind.ExprCall or lhs.kind == ExprKind.ExprMethodCall or lhs.kind == ExprKind.ExprCallExpr
+            s = ast_new_stmt(StmtKind.StmtExpr, p.file, t.line, t.col)
+            s.expr_a = lhs
+            return s
+        end
+        p_error(p, lhs.line, lhs.col, "Expected statement (assignment, declaration, or call)")
+        return null
+    end
+
+    got = tok_name(t.kind)
+    p_error(p, t.line, t.col, "Unexpected {got} where a statement was expected")
+    return null
+end
+
+fn p_parse_match_stmt(p: Parser) -> StmtNode
+    mt = p_advance(p)
+    subject = p_parse_expr(p)
+    if subject == null -> return null
+    if p_expect(p, TokKind.Newline, "newline after 'match' subject") == null -> return null
+
+    s = ast_new_stmt(StmtKind.StmtMatch, p.file, mt.line, mt.col)
+    s.expr_a = subject
+    p_skip_newlines(p)
+
+    while p_check(p, TokKind.KwCase)
+        ct = p_advance(p)
+        pat = p_parse_expr(p)
+        if pat == null -> return null
+        cbody: StmtNode[] = []
+        if p_match(p, TokKind.Arrow)
+            inline_s = p_parse_simple_stmt(p, true)
+            if inline_s == null -> return null
+            push(cbody, inline_s)
+            if not p_expect_stmt_end(p) -> return null
+        else
+            if p_expect(p, TokKind.Newline, "newline or '->' after 'case' pattern") == null -> return null
+            if not p_parse_block(p, cbody, STOP_CASE | STOP_ELSE) -> return null
+        end
+        push(s.cases, MatchCase(pat, cbody, ct.line, ct.col))
+        p_skip_newlines(p)
+    end
+
+    if p_match(p, TokKind.KwElse)
+        s.has_else = true
+        if p_match(p, TokKind.Arrow)
+            inline_s = p_parse_simple_stmt(p, true)
+            if inline_s == null -> return null
+            push(s.body_a, inline_s)
+            if not p_expect_stmt_end(p) -> return null
+        else
+            if p_expect(p, TokKind.Newline, "newline or '->' after 'else'") == null -> return null
+            if not p_parse_block(p, s.body_a, 0) -> return null
+        end
+        p_skip_newlines(p)
+    end
+
+    if p_expect(p, TokKind.KwEnd, "'end' to close 'match' block") == null -> return null
+    return s
+end
+
+fn p_parse_try_stmt(p: Parser) -> StmtNode
+    tt = p_advance(p)
+    if p_expect(p, TokKind.Newline, "newline after 'try'") == null -> return null
+    s = ast_new_stmt(StmtKind.StmtTry, p.file, tt.line, tt.col)
+    if not p_parse_block(p, s.body_a, STOP_CATCH | STOP_FINALLY) -> return null
+    if p_check(p, TokKind.KwCatch)
+        p_advance(p)
+        s.has_catch = true
+        err_tok = p_expect(p, TokKind.Ident, "error variable name after 'catch'")
+        if err_tok == null -> return null
+        s.err_var = err_tok.text
+        s.err_line = err_tok.line
+        s.err_col = err_tok.col
+        if p_expect(p, TokKind.Newline, "newline after 'catch' header") == null -> return null
+        if not p_parse_block(p, s.body_b, STOP_FINALLY) -> return null
+    end
+    if p_tok_is_kw(p_peek(p), "finally")
+        p_advance(p)
+        if p_expect(p, TokKind.Newline, "newline after 'finally'") == null -> return null
+        s.has_finally = true
+        if not p_parse_block(p, s.finally_body, 0) -> return null
+    else if not s.has_catch
+        bad = p_peek(p)
+        p_error(p, bad.line, bad.col, "Expected 'catch' or 'finally' after 'try' block")
+        return null
+    end
+    if p_expect(p, TokKind.KwEnd, "'end' to close 'try' block") == null -> return null
+    return s
+end
+
+fn p_parse_stmt(p: Parser) -> StmtNode
+    t = p_peek(p)
+
+    if t.kind == TokKind.At
+        p_error(p, t.line, t.col, "Attributes ('@...') can only precede top-level declarations or methods")
+        return null
+    end
+    if t.kind == TokKind.KwFn
+        p_error(p, t.line, t.col, "Functions can only be declared at top level")
+        return null
+    end
+    if t.kind == TokKind.KwStruct
+        p_error(p, t.line, t.col, "Structs can only be declared at top level")
+        return null
+    end
+    if t.kind == TokKind.KwEnum
+        p_error(p, t.line, t.col, "Enums can only be declared at top level")
+        return null
+    end
+    if t.kind == TokKind.KwImport
+        p_error(p, t.line, t.col, "Imports are only allowed at top level")
+        return null
+    end
+    if t.kind == TokKind.KwConst
+        p_error(p, t.line, t.col, "Constants can only be declared at top level")
+        return null
+    end
+    if t.kind == TokKind.KwExtern
+        p_error(p, t.line, t.col, "Extern declarations are only allowed at top level")
+        return null
+    end
+    if t.kind == TokKind.KwGlobal
+        p_error(p, t.line, t.col, "Global variables can only be declared at top level")
+        return null
+    end
+    if p_tok_is_kw(t, "type") and p_peek_n(p, 1).kind == TokKind.Ident and p_peek_n(p, 2).kind == TokKind.Eq
+        p_error(p, t.line, t.col, "Type aliases can only be declared at top level")
+        return null
+    end
+    if (p_tok_is_kw(t, "raw") and p_peek_n(p, 1).kind == TokKind.KwStruct) or (p_tok_is_kw(t, "packed") and p_tok_is_kw(p_peek_n(p, 1), "raw") and p_peek_n(p, 2).kind == TokKind.KwStruct)
+        p_error(p, t.line, t.col, "Raw structs can only be declared at top level")
+        return null
+    end
+    if (p_tok_is_kw(t, "raw") and p_tok_is_kw(p_peek_n(p, 1), "union")) or (p_tok_is_kw(t, "packed") and p_tok_is_kw(p_peek_n(p, 1), "raw") and p_tok_is_kw(p_peek_n(p, 2), "union"))
+        p_error(p, t.line, t.col, "Raw unions can only be declared at top level")
+        return null
+    end
+
+    if t.kind == TokKind.KwLabel
+        p_advance(p)
+        id = p_expect(p, TokKind.Ident, "label name after 'label'")
+        if id == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+        s = ast_new_stmt(StmtKind.StmtLabel, p.file, t.line, t.col)
+        s.name = id.text
+        return s
+    end
+
+    if t.kind == TokKind.KwIf
+        s = p_parse_if_stmt(p, true)
+        if s == null or not p_expect_stmt_end(p) -> return null
+        return s
+    end
+
+    if t.kind == TokKind.KwMatch
+        s = p_parse_match_stmt(p)
+        if s == null or not p_expect_stmt_end(p) -> return null
+        return s
+    end
+
+    if t.kind == TokKind.KwZone
+        p_advance(p)
+        if p_expect(p, TokKind.Newline, "newline after 'zone'") == null -> return null
+        s = ast_new_stmt(StmtKind.StmtZone, p.file, t.line, t.col)
+        if not p_parse_block(p, s.body_a, 0) -> return null
+        if p_expect(p, TokKind.KwEnd, "'end' to close 'zone' block") == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+        return s
+    end
+
+    if p_tok_is_kw(t, "synchronized") and p_peek_n(p, 1).kind == TokKind.LParen
+        p_advance(p)
+        p_advance(p)
+        mtx_expr = p_parse_expr(p)
+        if mtx_expr == null -> return null
+        if p_expect(p, TokKind.RParen, "')' after mutex expression in 'synchronized'") == null -> return null
+        if p_expect(p, TokKind.Newline, "newline after 'synchronized(...)'") == null -> return null
+        sync_body: StmtNode[] = []
+        if not p_parse_block(p, sync_body, 0) -> return null
+        if p_expect(p, TokKind.KwEnd, "'end' to close 'synchronized' block") == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+        p.sync_id += 1
+        mname = "_fl_smtx_{p.sync_id}"
+
+        vd = ast_new_stmt(StmtKind.StmtVarDecl, p.file, t.line, t.col)
+        vd.name = mname
+        vd.ann_type = ast_new_type_named(TypeKind.TyStruct, "Mutex")
+        vd.expr_a = mtx_expr
+
+        id1 = ast_new_expr(ExprKind.ExprIdent, p.file, t.line, t.col)
+        id1.ident = mname
+        lock_call = ast_new_expr(ExprKind.ExprCall, p.file, t.line, t.col)
+        lock_call.call_name = "mutex_lock"
+        push(lock_call.args, id1)
+        lock_st = ast_new_stmt(StmtKind.StmtExpr, p.file, t.line, t.col)
+        lock_st.expr_a = lock_call
+
+        id2 = ast_new_expr(ExprKind.ExprIdent, p.file, t.line, t.col)
+        id2.ident = mname
+        unlock_call = ast_new_expr(ExprKind.ExprCall, p.file, t.line, t.col)
+        unlock_call.call_name = "mutex_unlock"
+        push(unlock_call.args, id2)
+        unlock_st = ast_new_stmt(StmtKind.StmtExpr, p.file, t.line, t.col)
+        unlock_st.expr_a = unlock_call
+
+        ts = ast_new_stmt(StmtKind.StmtTry, p.file, t.line, t.col)
+        ts.body_a = sync_body
+        ts.has_catch = false
+        ts.has_finally = true
+        push(ts.finally_body, unlock_st)
+
+        cond = ast_new_expr(ExprKind.ExprBool, p.file, t.line, t.col)
+        cond.bool_val = true
+        bbody: StmtNode[] = []
+        push(bbody, vd)
+        push(bbody, lock_st)
+        push(bbody, ts)
+        s = ast_new_stmt(StmtKind.StmtIf, p.file, t.line, t.col)
+        push(s.branches, IfBranch(cond, bbody, t.line, t.col))
+        return s
+    end
+
+    if t.kind == TokKind.KwTry
+        s = p_parse_try_stmt(p)
+        if s == null or not p_expect_stmt_end(p) -> return null
+        return s
+    end
+
+    if t.kind == TokKind.KwRepeat
+        p_advance(p)
+        count = p_parse_expr(p)
+        if count == null -> return null
+        if p_expect(p, TokKind.Newline, "newline after 'repeat' count") == null -> return null
+        s = ast_new_stmt(StmtKind.StmtRepeat, p.file, t.line, t.col)
+        s.expr_a = count
+        if not p_parse_block(p, s.body_a, 0) -> return null
+        if p_expect(p, TokKind.KwEnd, "'end' to close 'repeat' block") == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+        return s
+    end
+
+    if t.kind == TokKind.KwFor
+        p_advance(p)
+        first_var = p_expect(p, TokKind.Ident, "loop variable name after 'for'")
+        if first_var == null -> return null
+        idx_tok: Token = null
+        var_tok = first_var
+        if p_match(p, TokKind.Comma)
+            idx_tok = first_var
+            var_tok = p_expect(p, TokKind.Ident, "element variable name after ',' in 'for'")
+            if var_tok == null -> return null
+        end
+        if p_expect(p, TokKind.KwIn, "'in' after loop variable") == null -> return null
+        first_expr = p_parse_expr(p)
+        if first_expr == null -> return null
+        is_each = true
+        end_expr: ExprNode = null
+        step_expr: ExprNode = null
+        if p_match(p, TokKind.DotDot)
+            if idx_tok != null
+                p_error(p, idx_tok.line, idx_tok.col, "Indexed 'for i, x in' cannot be used with a range")
+                return null
+            end
+            is_each = false
+            end_expr = p_parse_expr(p)
+            if end_expr == null -> return null
+            if p_tok_is_kw(p_peek(p), "step")
+                p_advance(p)
+                step_expr = p_parse_expr(p)
+                if step_expr == null -> return null
+            end
+        end
+        nl_msg = "newline or '..' after 'for' iterable"
+        if not is_each -> nl_msg = "newline after 'for' range"
+        if p_expect(p, TokKind.Newline, nl_msg) == null -> return null
+        s = ast_new_stmt(StmtKind.StmtFor, p.file, t.line, t.col)
+        if idx_tok != null
+            s.idx_var = idx_tok.text
+            s.idx_line = idx_tok.line
+            s.idx_col = idx_tok.col
+        end
+        s.name = var_tok.text
+        s.var_line = var_tok.line
+        s.var_col = var_tok.col
+        s.is_each = is_each
+        s.expr_a = first_expr
+        s.expr_b = end_expr
+        s.expr_c = step_expr
+        if not p_parse_block(p, s.body_a, 0) -> return null
+        if p_expect(p, TokKind.KwEnd, "'end' to close 'for' block") == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+        return s
+    end
+
+    if t.kind == TokKind.KwWhile
+        p_advance(p)
+        cond = p_parse_expr(p)
+        if cond == null -> return null
+        if p_expect(p, TokKind.Newline, "newline after 'while' condition") == null -> return null
+        s = ast_new_stmt(StmtKind.StmtWhile, p.file, t.line, t.col)
+        s.expr_a = cond
+        if not p_parse_block(p, s.body_a, 0) -> return null
+        if p_expect(p, TokKind.KwEnd, "'end' to close 'while' block") == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+        return s
+    end
+
+    s = p_parse_simple_stmt(p, false)
+    if s == null or not p_expect_stmt_end(p) -> return null
+    return s
+end
+
+fn p_parse_block(p: Parser, out: StmtNode[], stop_flags: int) -> bool
+    p_skip_newlines(p)
+    while not p_is_block_stop(p, stop_flags)
+        s = p_parse_stmt(p)
+        if s == null -> return false
+        push(out, s)
+        p_skip_newlines(p)
+    end
+    if p_check(p, TokKind.Eof)
+        t = p_peek(p)
+        p_error(p, t.line, t.col, "Unexpected end of file (missing 'end'?)")
+        return false
+    end
+    return true
+end
+
+# ---- Top-Level Declarations ----
+
+fn p_parse_type_params(p: Parser) -> StrListResult
+    tps: str[] = []
+    if not p_match(p, TokKind.LBracket) -> return StrListResult(tps, true)
+    if p_check(p, TokKind.RBracket)
+        t = p_peek(p)
+        p_error(p, t.line, t.col, "Expected type parameter name in '[...]'")
+        return StrListResult(tps, false)
+    end
+    while true
+        tp = p_expect(p, TokKind.Ident, "type parameter name")
+        if tp == null -> return StrListResult(tps, false)
+        i = 0
+        while i < len(tps)
+            if tps[i] == tp.text
+                p_error(p, tp.line, tp.col, "Duplicate type parameter '{tp.text}'")
+                return StrListResult(tps, false)
+            end
+            i += 1
+        end
+        push(tps, tp.text)
+        if not p_match(p, TokKind.Comma) -> break
+    end
+    if p_expect(p, TokKind.RBracket, "']' after type parameters") == null
+        return StrListResult(tps, false)
+    end
+    return StrListResult(tps, true)
+end
+
+fn p_parse_fn(p: Parser, attrs: AttrInfo) -> FuncDecl
+    fn_tok = p_advance(p)
+    name_tok = p_expect(p, TokKind.Ident, "function name after 'fn'")
+    if name_tok == null -> return null
+    tpr = p_parse_type_params(p)
+    if not tpr.ok -> return null
+    if p_expect(p, TokKind.LParen, "'(' after function name") == null -> return null
+    pr = p_parse_param_list(p)
+    if not pr.ok -> return null
+    ret_t = ast_new_type(TypeKind.TyNone)
+    if p_match(p, TokKind.Arrow)
+        ret_t = p_parse_type(p)
+        if ret_t == null -> return null
+    end
+    body: StmtNode[] = []
+    if p_match(p, TokKind.Eq)
+        eq_tok = p_peek(p)
+        if ret_t.kind == TypeKind.TyNone
+            p_error(p, eq_tok.line, eq_tok.col, "Short function form '= <expr>' requires a return type (-> type)")
+            return null
+        end
+        expr = p_parse_expr(p)
+        if expr == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+        rs = ast_new_stmt(StmtKind.StmtReturn, p.file, expr.line, expr.col)
+        rs.expr_a = expr
+        push(body, rs)
+    else
+        if p_expect(p, TokKind.Newline, "newline or '=' after function header") == null -> return null
+        if not p_parse_block(p, body, 0) -> return null
+        if p_expect(p, TokKind.KwEnd, "'end' to close function body") == null -> return null
+        if not p_expect_stmt_end(p) -> return null
+    end
+    return FuncDecl(name_tok.text, tpr.items, pr.params, ret_t, body, attrs, p.file, fn_tok.line, fn_tok.col, false)
+end
+
+fn p_parse_enum_decl(p: Parser, prog: Program) -> bool
+    et = p_advance(p)
+    nt = p_expect(p, TokKind.Ident, "enum name after 'enum'")
+    if nt == null -> return false
+    if p_expect(p, TokKind.Newline, "newline after enum name") == null -> return false
+    variants: EnumVariant[] = []
+    p_skip_newlines(p)
+    while not p_check(p, TokKind.Eof) and not p_check(p, TokKind.KwEnd)
+        vt = p_expect(p, TokKind.Ident, "enum variant name")
+        if vt == null -> return false
+        if not p_expect_stmt_end(p) -> return false
+        push(variants, EnumVariant(vt.text, vt.line, vt.col))
+        p_skip_newlines(p)
+    end
+    if p_expect(p, TokKind.KwEnd, "'end' to close 'enum' declaration") == null -> return false
+    if not p_expect_stmt_end(p) -> return false
+    if len(variants) == 0
+        p_error(p, et.line, et.col, "Enum '{nt.text}' must declare at least one variant")
+        return false
+    end
+    push(prog.enums, EnumDecl(nt.text, variants, p.file, et.line, et.col))
+    return true
+end
+
+fn p_parse_interface_decl(p: Parser, prog: Program) -> bool
+    kt = p_advance(p)
+    nt = p_expect(p, TokKind.Ident, "interface name after 'interface'")
+    if nt == null -> return false
+    if p_expect(p, TokKind.Newline, "newline after interface name") == null -> return false
+    methods: FuncDecl[] = []
+    p_skip_newlines(p)
+    while not p_check(p, TokKind.Eof) and not p_check(p, TokKind.KwEnd)
+        ft = p_expect(p, TokKind.KwFn, "method signature 'fn' inside 'interface'")
+        if ft == null -> return false
+        mt = p_expect(p, TokKind.Ident, "method name in 'interface'")
+        if mt == null -> return false
+        if p_expect(p, TokKind.LParen, "'(' after interface method name") == null -> return false
+        pr = p_parse_param_list(p)
+        if not pr.ok -> return false
+        ret_t = ast_new_type(TypeKind.TyNone)
+        if p_match(p, TokKind.Arrow)
+            ret_t = p_parse_type(p)
+            if ret_t == null -> return false
+        end
+        if not p_expect_stmt_end(p) -> return false
+        empty_tps: str[] = []
+        empty_body: StmtNode[] = []
+        push(methods, FuncDecl(mt.text, empty_tps, pr.params, ret_t, empty_body, ast_new_attrs(), p.file, ft.line, ft.col, false))
+        p_skip_newlines(p)
+    end
+    if p_expect(p, TokKind.KwEnd, "'end' to close 'interface'") == null -> return false
+    if not p_expect_stmt_end(p) -> return false
+    push(prog.ifaces, InterfaceDecl(nt.text, methods, p.file, kt.line, kt.col))
+    return true
+end
+
+fn p_parse_struct_decl(p: Parser, prog: Program, is_raw: bool, is_packed: bool, is_union: bool, attrs: AttrInfo) -> bool
+    st_tok = p_advance(p)
+    what_name = "struct name after 'struct'"
+    what_nl = "newline after struct name"
+    what_end = "'end' to close 'struct' declaration"
+    if is_union
+        what_name = "union name after 'union'"
+        what_nl = "newline after union name"
+        what_end = "'end' to close 'union' declaration"
+    end
+    nt = p_expect(p, TokKind.Ident, what_name)
+    if nt == null -> return false
+    tpr = p_parse_type_params(p)
+    if not tpr.ok -> return false
+    base_name = ""
+    if p_tok_is_kw(p_peek(p), "extends")
+        et = p_advance(p)
+        if is_union
+            p_error(p, et.line, et.col, "'raw union' cannot use 'extends'")
+            return false
+        end
+        bt = p_expect(p, TokKind.Ident, "base type name after 'extends'")
+        if bt == null -> return false
+        base_name = bt.text
+    end
+    ifaces: str[] = []
+    if p_tok_is_kw(p_peek(p), "implements")
+        it = p_advance(p)
+        if is_raw or is_union
+            p_error(p, it.line, it.col, "'implements' is only allowed on heap 'struct' declarations")
+            return false
+        end
+        while true
+            inm = p_expect(p, TokKind.Ident, "interface name after 'implements'")
+            if inm == null -> return false
+            push(ifaces, inm.text)
+            if not p_match(p, TokKind.Comma) -> break
+        end
+    end
+    if p_expect(p, TokKind.Newline, what_nl) == null -> return false
+
+    fields: FieldDecl[] = []
+    methods: FuncDecl[] = []
+    sas: StaticAssertDecl[] = []
+    p_skip_newlines(p)
+
+    while not p_check(p, TokKind.Eof) and not p_check(p, TokKind.KwEnd)
+        cur = p_peek(p)
+        if p_tok_is_kw(cur, "static_assert") and p_peek_n(p, 1).kind != TokKind.Colon
+            sat = p_advance(p)
+            cond = p_parse_expr(p)
+            if cond == null -> return false
+            msg_s = ""
+            has_m = false
+            if p_match(p, TokKind.Comma)
+                mr = p_parse_plain_string(p, "message string in 'static_assert'")
+                if not mr.ok -> return false
+                msg_s = mr.val
+                has_m = true
+            end
+            if not p_expect_stmt_end(p) -> return false
+            push(sas, StaticAssertDecl(cond, msg_s, has_m, p.file, sat.line, sat.col))
+        else if p_check(p, TokKind.KwFn) or p_check(p, TokKind.At)
+            mattrs = ast_new_attrs()
+            if p_check(p, TokKind.At)
+                mattrs = p_parse_attrs(p, true)
+                if mattrs == null -> return false
+            end
+            if not p_check(p, TokKind.KwFn)
+                tk = p_peek(p)
+                p_error(p, tk.line, tk.col, "Expected 'fn' method after attributes")
+                return false
+            end
+            method = p_parse_fn(p, mattrs)
+            if method == null -> return false
+            if len(method.type_params) > 0
+                p_error(p, method.line, method.col, "Methods cannot declare their own type parameters")
+                return false
+            end
+            push(methods, method)
+        else
+            is_weak = false
+            fline = cur.line
+            fcol = cur.col
+            if p_tok_is_kw(cur, "weak") and p_peek_n(p, 1).kind == TokKind.Ident
+                is_weak = true
+                p_advance(p)
+                nxt = p_peek(p)
+                fline = nxt.line
+                fcol = nxt.col
+            end
+            fn_tok = p_expect(p, TokKind.Ident, "field name or 'fn'")
+            if fn_tok == null -> return false
+            if p_expect(p, TokKind.Colon, "':' after field name") == null -> return false
+            ft = p_parse_type(p)
+            if ft == null -> return false
+            if not p_expect_stmt_end(p) -> return false
+            push(fields, FieldDecl(fn_tok.text, ft, is_weak, fline, fcol))
+        end
+        p_skip_newlines(p)
+    end
+
+    if p_expect(p, TokKind.KwEnd, what_end) == null -> return false
+    if not p_expect_stmt_end(p) -> return false
+    eff_raw = is_raw or is_union
+    empty_gtas: TypeNode[] = []
+    push(prog.structs, StructDecl(nt.text, base_name, ifaces, eff_raw, is_packed, is_union, tpr.items, "", empty_gtas, fields, methods, sas, attrs, p.file, st_tok.line, st_tok.col))
+    return true
+end
+
+fn p_parse_import_decl(p: Parser, prog: Program) -> bool
+    it = p_advance(p)
+    pr = p_parse_plain_string(p, "string path after 'import'")
+    if not pr.ok -> return false
+    if len(pr.val) == 0
+        p_error(p, it.line, it.col, "Import path cannot be empty")
+        return false
+    end
+    if not p_expect_stmt_end(p) -> return false
+    push(prog.imports, ImportDecl(pr.val, p.file, it.line, it.col))
+    return true
+end
+
+fn p_parse_type_alias_decl(p: Parser, prog: Program) -> bool
+    tt = p_advance(p)
+    nt = p_expect(p, TokKind.Ident, "alias name after 'type'")
+    if nt == null -> return false
+    if p_expect(p, TokKind.Eq, "'=' in type alias declaration") == null -> return false
+    target = p_parse_type(p)
+    if target == null -> return false
+    if not p_expect_stmt_end(p) -> return false
+    push(prog.aliases, TypeAliasDecl(nt.text, target, p.file, tt.line, tt.col))
+    return true
+end
+
+fn p_parse_const_decl(p: Parser, prog: Program) -> bool
+    ct = p_advance(p)
+    nt = p_expect(p, TokKind.Ident, "constant name after 'const'")
+    if nt == null -> return false
+    ann_t: TypeNode = null
+    if p_match(p, TokKind.Colon)
+        ann_t = p_parse_type(p)
+        if ann_t == null -> return false
+    end
+    if p_expect(p, TokKind.Eq, "'=' in constant declaration") == null -> return false
+    val = p_parse_expr(p)
+    if val == null -> return false
+    if not p_expect_stmt_end(p) -> return false
+    push(prog.consts, ConstDecl(nt.text, ann_t, val, p.file, ct.line, ct.col))
+    return true
+end
+
+fn p_parse_global_decl(p: Parser, prog: Program, attrs: AttrInfo) -> bool
+    gt = p_advance(p)
+    nt = p_expect(p, TokKind.Ident, "variable name after 'global'")
+    if nt == null -> return false
+    ann_t: TypeNode = null
+    if p_match(p, TokKind.Colon)
+        ann_t = p_parse_type(p)
+        if ann_t == null -> return false
+    end
+    init_e: ExprNode = null
+    if p_match(p, TokKind.Eq)
+        init_e = p_parse_expr(p)
+        if init_e == null -> return false
+    end
+    if ann_t == null and init_e == null
+        p_error(p, nt.line, nt.col, "Global variable '{nt.text}' requires a type annotation or initializer")
+        return false
+    end
+    if not p_expect_stmt_end(p) -> return false
+    push(prog.globals, GlobalDecl(nt.text, ann_t, init_e, attrs, p.file, gt.line, gt.col))
+    return true
+end
+
+fn p_parse_extern_decl(p: Parser, prog: Program, attrs: AttrInfo) -> bool
+    et = p_advance(p)
+    header = ""
+    if p_check(p, TokKind.StrLit)
+        hr = p_parse_plain_string(p, "extern header path")
+        if not hr.ok -> return false
+        if len(hr.val) == 0
+            p_error(p, et.line, et.col, "Extern header path cannot be empty")
+            return false
+        end
+        header = hr.val
+    end
+    if p_expect(p, TokKind.KwFn, "'fn' after 'extern'") == null -> return false
+    nt = p_expect(p, TokKind.Ident, "function name after 'extern fn'")
+    if nt == null -> return false
+    if p_expect(p, TokKind.LParen, "'(' after extern function name") == null -> return false
+    pr = p_parse_param_list(p)
+    if not pr.ok -> return false
+    ret_t = ast_new_type(TypeKind.TyNone)
+    if p_match(p, TokKind.Arrow)
+        ret_t = p_parse_type(p)
+        if ret_t == null -> return false
+    end
+    if not p_expect_stmt_end(p) -> return false
+    push(prog.externs, ExternDecl(nt.text, header, pr.params, ret_t, attrs, p.file, et.line, et.col))
+    return true
+end
+
+fn parse_tokens(file: str, tokens: Token[], diag: DiagState) -> Program
+    p = p_new(file, tokens, diag)
+    prog = ast_new_program()
+
+    p_skip_newlines(p)
+    while not p_check(p, TokKind.Eof)
+        attrs = ast_new_attrs()
+        has_attrs = false
+        if p_check(p, TokKind.At)
+            has_attrs = true
+            attrs = p_parse_attrs(p, true)
+            if attrs == null -> return null
+        end
+
+        cur = p_peek(p)
+        if cur.kind == TokKind.KwGlobal
+            if not p_parse_global_decl(p, prog, attrs) -> return null
+        else if cur.kind == TokKind.KwExtern
+            if not p_parse_extern_decl(p, prog, attrs) -> return null
+        else if p_tok_is_kw(cur, "packed") and (p_tok_is_kw(p_peek_n(p, 1), "raw") or p_peek_n(p, 1).kind == TokKind.KwStruct or p_tok_is_kw(p_peek_n(p, 1), "union"))
+            p_advance(p)
+            if not p_tok_is_kw(p_peek(p), "raw")
+                tk = p_peek(p)
+                gn = tok_name(tk.kind)
+                p_error(p, tk.line, tk.col, "Expected 'raw' after 'packed', got {gn}")
+                return null
+            end
+            p_advance(p)
+            is_u = p_tok_is_kw(p_peek(p), "union")
+            if not p_check(p, TokKind.KwStruct) and not is_u
+                tk = p_peek(p)
+                p_error(p, tk.line, tk.col, "Expected 'struct' or 'union' after 'packed raw'")
+                return null
+            end
+            if not p_parse_struct_decl(p, prog, true, true, is_u, attrs) -> return null
+        else if p_tok_is_kw(cur, "raw") and (p_peek_n(p, 1).kind == TokKind.KwStruct or p_tok_is_kw(p_peek_n(p, 1), "union"))
+            p_advance(p)
+            is_u = p_tok_is_kw(p_peek(p), "union")
+            if not p_parse_struct_decl(p, prog, true, false, is_u, attrs) -> return null
+        else if cur.kind == TokKind.KwStruct
+            if not p_parse_struct_decl(p, prog, false, false, false, attrs) -> return null
+        else if cur.kind == TokKind.KwFn
+            fn_decl = p_parse_fn(p, attrs)
+            if fn_decl == null -> return null
+            push(prog.funcs, fn_decl)
+        else if has_attrs
+            p_error(p, cur.line, cur.col, "Attributes can only precede 'fn', 'extern fn', 'global', 'raw struct', or 'raw union'")
+            return null
+        else if cur.kind == TokKind.KwImport
+            if not p_parse_import_decl(p, prog) -> return null
+        else if p_tok_is_kw(cur, "type") and p_peek_n(p, 1).kind == TokKind.Ident and p_peek_n(p, 2).kind == TokKind.Eq
+            if not p_parse_type_alias_decl(p, prog) -> return null
+        else if cur.kind == TokKind.KwConst
+            if not p_parse_const_decl(p, prog) -> return null
+        else if p_tok_is_kw(cur, "init") and p_peek_n(p, 1).kind == TokKind.Newline
+            p_advance(p)
+            p_advance(p)
+            ib: StmtNode[] = []
+            if not p_parse_block(p, ib, 0) -> return null
+            if p_expect(p, TokKind.KwEnd, "'end' to close 'init' block") == null -> return null
+            if not p_expect_stmt_end(p) -> return null
+            ik = 0
+            while ik < len(ib)
+                push(prog.init_stmts, ib[ik])
+                ik += 1
+            end
+        else if p_tok_is_kw(cur, "interface") and p_peek_n(p, 1).kind == TokKind.Ident
+            if not p_parse_interface_decl(p, prog) -> return null
+        else if cur.kind == TokKind.KwEnum
+            if not p_parse_enum_decl(p, prog) -> return null
+        else if p_tok_is_kw(cur, "static_assert")
+            sat = p_advance(p)
+            cond = p_parse_expr(p)
+            if cond == null -> return null
+            msg_s = ""
+            has_m = false
+            if p_match(p, TokKind.Comma)
+                mr = p_parse_plain_string(p, "message string in 'static_assert'")
+                if not mr.ok -> return null
+                msg_s = mr.val
+                has_m = true
+            end
+            if not p_expect_stmt_end(p) -> return null
+            push(prog.static_asserts, StaticAssertDecl(cond, msg_s, has_m, p.file, sat.line, sat.col))
+        else
+            s = p_parse_stmt(p)
+            if s == null -> return null
+            push(prog.top_stmts, s)
+        end
+        p_skip_newlines(p)
+    end
+
+    return prog
+end
+
+# ---- Path Normalization & Module Loader ----
+
+fn path_is_sep(c: str) -> bool = c == "/" or c == "\\"
+
+fn path_is_abs(p: str) -> bool
+    plen = len(p)
+    if plen == 0 -> return false
+    if path_is_sep(substr(p, 0, 1)) -> return true
+    if plen >= 3
+        b0 = ord(substr(p, 0, 1)) as u8
+        if lex_is_alpha(b0) and substr(p, 1, 1) == ":" and path_is_sep(substr(p, 2, 1))
+            return true
+        end
+    end
+    return false
+end
+
+fn path_dirname(p: str) -> str
+    i = len(p)
+    while i > 0 and not path_is_sep(substr(p, i - 1, 1))
+        i -= 1
+    end
+    if i == 0 -> return "."
+    if i == 1 and path_is_sep(substr(p, 0, 1)) -> return "/"
+    if i == 3 and len(p) >= 3
+        b0 = ord(substr(p, 0, 1)) as u8
+        if lex_is_alpha(b0) and substr(p, 1, 1) == ":"
+            return substr(p, 0, 3)
+        end
+    end
+    return substr(p, 0, i - 1)
+end
+
+fn path_normalize_join(base_dir: str, rel_path: str) -> str
+    joined = rel_path
+    if not path_is_abs(rel_path) and len(base_dir) > 0 and base_dir != "."
+        blen = len(base_dir)
+        if path_is_sep(substr(base_dir, blen - 1, 1))
+            joined = base_dir + rel_path
+        else
+            joined = base_dir + "/" + rel_path
+        end
+    end
+
+    jlen = len(joined)
+    drive = ""
+    start = 0
+    is_abs = false
+    if jlen >= 2
+        b0 = ord(substr(joined, 0, 1)) as u8
+        if lex_is_alpha(b0) and substr(joined, 1, 1) == ":"
+            drive = substr(joined, 0, 2)
+            start = 2
+        end
+    end
+    if start < jlen and path_is_sep(substr(joined, start, 1))
+        is_abs = true
+    end
+
+    segs: str[] = []
+    i = start
+    while i < jlen
+        while i < jlen and path_is_sep(substr(joined, i, 1))
+            i += 1
+        end
+        if i >= jlen -> break
+        seg_start = i
+        while i < jlen and not path_is_sep(substr(joined, i, 1))
+            i += 1
+        end
+        seg = substr(joined, seg_start, i - seg_start)
+        if seg == "." -> continue
+        if seg == ".."
+            if len(segs) > 0 and segs[len(segs) - 1] != ".."
+                pop(segs)
+            else if not is_abs
+                push(segs, "..")
+            end
+            continue
+        end
+        push(segs, seg)
+    end
+
+    body = join(segs, "/")
+    prefix = drive
+    if is_abs -> prefix = prefix + "/"
+    res = prefix + body
+    if len(res) == 0 -> return "."
+    return res
+end
+
+fn ml_new(diag: DiagState) -> ModuleLoader
+    loaded: str[] = []
+    loading: str[] = []
+    return ModuleLoader(loaded, loading, diag)
+end
+
+fn ml_contains(items: str[], target: str) -> bool
+    i = 0
+    while i < len(items)
+        if items[i] == target -> return true
+        i += 1
+    end
+    return false
+end
+
+fn ml_merge_program(dst: Program, src: Program, include_top: bool)
+    i = 0
+    while i < len(src.aliases)
+        push(dst.aliases, src.aliases[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.consts)
+        push(dst.consts, src.consts[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.globals)
+        push(dst.globals, src.globals[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.externs)
+        push(dst.externs, src.externs[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.enums)
+        push(dst.enums, src.enums[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.ifaces)
+        push(dst.ifaces, src.ifaces[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.structs)
+        push(dst.structs, src.structs[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.funcs)
+        push(dst.funcs, src.funcs[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.static_asserts)
+        push(dst.static_asserts, src.static_asserts[i])
+        i += 1
+    end
+    i = 0
+    while i < len(src.init_stmts)
+        push(dst.init_stmts, src.init_stmts[i])
+        i += 1
+    end
+    if include_top
+        i = 0
+        while i < len(src.top_stmts)
+            push(dst.top_stmts, src.top_stmts[i])
+            i += 1
+        end
+    end
+end
+
+fn ml_load_module(ml: ModuleLoader, path: str, root: Program, is_root: bool, err_file: str, err_line: int, err_col: int) -> bool
+    norm = path_normalize_join(".", path)
+    ef = err_file
+    if len(ef) == 0 -> ef = norm
+
+    if ml_contains(ml.loading, norm)
+        # v2.3: allow circular imports — declarations across modules resolve in multi-pass codegen
+        return true
+    end
+    if ml_contains(ml.loaded, norm)
+        return true
+    end
+
+    src_text = ""
+    src_bytes: u8[] = []
+    try
+        src_text = read_file(norm)
+        src_bytes = read_bytes(norm)
+    catch _err
+        diag_error(ml.diag, ef, err_line, err_col, "Cannot open file '{norm}'")
+        return false
+    end
+    diag_register(ml.diag, norm, src_text)
+
+    push(ml.loading, norm)
+    lres = lex_file_bytes(ml.diag, norm, src_bytes)
+    if not lres.ok
+        return false
+    end
+
+    mod = parse_tokens(norm, lres.tokens, ml.diag)
+    if mod == null
+        return false
+    end
+
+    dir = path_dirname(norm)
+    i = 0
+    while i < len(mod.imports)
+        imp = mod.imports[i]
+        sub_path = path_normalize_join(dir, imp.path)
+        if not ml_load_module(ml, sub_path, root, false, imp.file, imp.line, imp.col)
+            return false
+        end
+        i += 1
+    end
+
+    ml_merge_program(root, mod, is_root)
+    if len(ml.loading) > 0
+        pop(ml.loading)
+    end
+    push(ml.loaded, norm)
+    return true
+end
+
+fn parse_file_with_imports(path: str, diag: DiagState) -> Program
+    ml = ml_new(diag)
+    root = ast_new_program()
+    if not ml_load_module(ml, path, root, true, path, 0, 0)
+        return null
+    end
+    return root
+end

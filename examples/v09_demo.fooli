@@ -1,0 +1,140 @@
+# Foolish v0.9 demo: Bare-Metal & UEFI primitives (portable on ARM64 and x86_64)
+
+const PAGE_SIZE: int = 4096
+static_assert PAGE_SIZE == 4096, "PAGE_SIZE must be 4096"
+static_assert (PAGE_SIZE & (PAGE_SIZE - 1)) == 0, "PAGE_SIZE must be power of 2"
+
+@align(16)
+raw struct AlignedVec4
+    x: u32
+    y: u32
+    z: u32
+    w: u32
+end
+
+static_assert sizeof(AlignedVec4) == 16, "AlignedVec4 must be 16 bytes"
+
+packed raw struct PacketHdr
+    magic: u16
+    flags: u8
+    len: u32
+end
+
+static_assert sizeof(PacketHdr) == 7, "PacketHdr must be packed to 7 bytes"
+
+@align(16)
+global g_aligned_buf: [u8; 32]
+
+@export("fl_v09_exported_add")
+@used
+fn exported_add(a: u32, b: u32) -> u32 = a + b
+
+@abi("ms")
+fn ms_mul_add(a: u64, b: u64) -> u64 = a * 2 + b
+
+type MsFn = @abi("ms") fn(u64, u64) -> u64
+
+@used
+@noreturn
+fn halt_never_called()
+    while true
+        compiler_barrier()
+    end
+end
+
+fn test_attrs_and_abi()
+    assert exported_add(19, 23) == 42
+    cb: MsFn = ms_mul_add
+    assert cb(10, 5) == 25
+    assert ((addr_of(g_aligned_buf) as u64) & 15) == 0
+    v: AlignedVec4
+    v.x = 1
+    assert ((addr_of(v) as u64) & 15) == 0
+    show "attrs_and_abi: ok align16=true"
+end
+
+fn test_extended_asm()
+    acc: u64 = 1234
+    src: u64 = 5678
+    out_slot: u64 = 0
+    asm("", out("=r", out_slot), inout("+r", acc), in("r", src), clobber("memory"), clobber("cc"))
+    _ = out_slot
+    assert acc == 1234
+    show "extended_asm: ok acc={acc}"
+end
+
+fn test_mmio_and_bits()
+    static_assert sizeof(u64) == 8, "u64 must be 8 bytes"
+    reg: u32 = 0
+    rp: *u32 = addr_of(reg)
+    volatile_store(rp, 0xCAFEBABE)
+    compiler_barrier()
+    assert volatile_load(rp) == 0xCAFEBABE
+
+    vec: AlignedVec4
+    vec.x = 7
+    vec.y = 8
+    vp: *AlignedVec4 = addr_of(vec)
+    got = volatile_load(vp)
+    assert got.x == 7 and got.y == 8
+
+    assert clz64(0) == 64
+    assert clz64(1) == 63
+    assert clz64(0x8000_0000_0000_0000) == 0
+
+    assert ctz64(0) == 64
+    assert ctz64(1) == 0
+    assert ctz64(0x80) == 7
+    assert ctz64(0x8000_0000_0000_0000) == 63
+
+    assert popcnt64(0) == 0
+    assert popcnt64(0xFFFF_FFFF_FFFF_FFFF) == 64
+    assert popcnt64(0b1011_0100) == 4
+
+    assert bswap16(0x1234) == 0x3412
+    assert bswap32(0x12345678) == 0x78563412
+    assert bswap64(0x0102030405060708) == 0x0807060504030201
+    show "mmio_and_bits: ok"
+end
+
+fn test_utf16()
+    path = u"\\foolish\\kernel.elf"
+    assert u16_len(path) == 19
+    assert path[0] == 0x005C
+    assert path[1] == 'f'
+
+    ru = u"Привет"
+    assert u16_len(ru) == 6
+
+    emoji = u"A😀B"
+    assert u16_len(emoji) == 4
+    assert emoji[0] == 0x0041
+    assert emoji[1] == 0xD83D
+    assert emoji[2] == 0xDE00
+    assert emoji[3] == 0x0042
+
+    esc = u"a\nb\t\u0041"
+    assert u16_len(esc) == 5
+    assert esc[1] == '\n' and esc[3] == '\t' and esc[4] == 'A'
+
+    # Verify null handling throws cleanly in hosted mode
+    caught = false
+    try
+        p0: *u16 = null
+        _ = u16_len(p0)
+    catch err
+        caught = true
+    end
+    assert caught
+    show "utf16: ok path_len={u16_len(path)} emoji_len={u16_len(emoji)}"
+end
+
+fn main()
+    test_attrs_and_abi()
+    test_extended_asm()
+    test_mmio_and_bits()
+    test_utf16()
+    show "v09_demo complete!"
+end
+
+main()

@@ -1,0 +1,74 @@
+# v04_demo.fooli — demonstrates all Foolish v0.4 systems features
+
+const MAX_BUF = 64
+const MAGIC: u32 = 0xDEADBEEF
+const PAGE_SHIFT = 12
+const PAGE_SIZE = 1 << PAGE_SHIFT
+
+extern fn puts(s: str) -> i32
+extern "stdlib.h" fn getenv(name: str) -> ptr
+
+fn check_const() -> u32
+    return MAGIC
+end
+
+# 1. Fixed-width integers, hex/binary literals, bitwise ops, and 'as' casts
+b: u8 = 0b1010_0101
+w: u16 = 0x1A2B
+mask: u8 = 0x0F
+high_u64: u64 = 0xFFFFFFFFFFFFFFFF
+show "b={b} w={w} and={b & mask} or={b | 0x0F} xor={b ^ 0xFF} not_mask={~mask} shl={1 << 4} shr={0xF0 >> 4}"
+show "const={check_const()} page={PAGE_SIZE} max={MAX_BUF} u64max={high_u64}"
+show "casts: f2i={3.9 as int} b2i={true as int} u8={300 as u8}"
+
+# 2. Nested lists (int[][], str[][], u8[][])
+matrix: int[][] = [[1, 2], [3, 4]]
+matrix[0][1] = 99
+push(matrix, [5, 6])
+show "matrix: {matrix[0][0]},{matrix[0][1]},{matrix[2][1]} len={len(matrix)}"
+
+grid: str[][] = [["a", "b"], []]
+push(grid[1], "c")
+show "grid: {grid[0][0]},{grid[1][0]}"
+
+chunks: u8[][] = [[0x41, 0x42], [0x43]]
+show "chunks: {chunks[0][0]},{chunks[1][0]}"
+
+# 3. Raw memory (ptr), null, mem_alloc/set/copy/free, ptr_add, peek/poke
+buf = mem_alloc(32)
+mem_set(buf, 0xAA, 16)
+poke8(buf, 0x7F)
+poke32(ptr_add(buf, 4), MAGIC)
+poke64(ptr_add(buf, 8), high_u64)
+dst = mem_alloc(32)
+mem_copy(dst, buf, 16)
+show "mem: p8={peek8(dst)} p32={peek32(ptr_add(dst, 4))} p64={peek64(ptr_add(dst, 8))} p1={peek8(ptr_add(dst, 1))}"
+
+addr = dst as u64
+roundtrip = addr as ptr
+show "ptr_eq={roundtrip == dst} not_null={dst != null}"
+
+try
+    poke8(null, 1)
+catch err
+    show "caught null: {contains(err, "null pointer")}"
+end
+
+mem_free(dst)
+mem_free(buf)
+mem_free(null)
+
+# 4. C FFI (extern fn)
+puts_rc = puts("extern puts works!")
+show "puts_rc_ok={puts_rc >= 0} env_ptr_null={getenv("FOOLISH_MISSING_XYZ") == null}"
+
+# 5. Binary files, filesystem, ord/chr
+dir = "v04_tmp_dir"
+ok_mk = mkdir(dir)
+bpath = dir + "/data.bin"
+out_bytes: u8[] = [ord("F") as u8, ord("L") as u8, 0x00, 0xFF]
+ok_wb = write_bytes(bpath, out_bytes)
+in_bytes = read_bytes(bpath)
+entries = list_dir(dir)
+show "bin: mk={ok_mk} wb={ok_wb} len={len(in_bytes)} b0={in_bytes[0]} b3={in_bytes[3]} chr={chr(65)} dir_len={len(entries)} first={entries[0]}"
+show "cwd_nonempty={len(cwd()) > 0} rm_file={remove_file(bpath)} rm_dir={remove_file(dir)}"

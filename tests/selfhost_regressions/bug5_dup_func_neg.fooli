@@ -1,0 +1,7 @@
+# Negative regression test #5: duplicate top-level function declaration
+
+fn f()
+end
+
+fn f()
+end

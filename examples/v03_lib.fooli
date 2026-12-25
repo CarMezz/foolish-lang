@@ -1,0 +1,34 @@
+# v03_lib.fooli — shared module with enum, struct + methods, and helper function
+
+enum State
+    Idle
+    Run
+    Dead
+end
+
+struct Player
+    name: str
+    hp: int
+    state: State
+    items: str[]
+
+    fn hit(dmg: int)
+        self.hp = self.hp - dmg
+        if self.hp <= 0
+            self.hp = 0
+            self.state = State.Dead
+        else
+            self.state = State.Run
+        end
+    end
+
+    fn add_item(item: str)
+        push(self.items, item)
+    end
+
+    fn is_alive() -> bool = self.hp > 0
+end
+
+fn clamp(x: int, lo: int, hi: int) -> int
+    return min(max(x, lo), hi)
+end

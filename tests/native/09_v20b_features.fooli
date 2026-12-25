@@ -1,0 +1,144 @@
+# tests/native/09_v20b_features.fooli — SSE2 float, tuples, fn ptrs, lambdas, by-value struct,
+# len(str), for-each, u"..." + u16_len, v0.9 bit/volatile primitives, @abi("ms"), @align, @export.
+
+@align(16)
+raw struct Vec2
+    x: float
+    y: float
+end
+
+raw struct Pair
+    a: int
+    b: int
+end
+
+type IntBinOp = fn(int, int) -> int
+type MsAddFn = @abi("ms") fn(int, int, int, int, int) -> int
+
+@export("v20b_exported_add")
+@used
+fn ext_add(a: int, b: int) -> int = a + b
+
+@abi("ms")
+fn ms_sum5(a: int, b: int, c: int, d: int, e: int) -> int
+    return a + b + c + d + e
+end
+
+fn apply_op(op: IntBinOp, x: int, y: int) -> int
+    return op(x, y)
+end
+
+fn make_vec(x: float, y: float) -> Vec2
+    v: Vec2
+    v.x = x
+    v.y = y
+    return v
+end
+
+fn mutate_pair(p: Pair) -> Pair
+    p.a += 100
+    p.b += 200
+    return p
+end
+
+fn make_tup(k: int) -> (int, float, bool)
+    return (k, (k as float) + 0.5, k > 0)
+end
+
+# 1. SSE2 float arithmetic, compound assign, comparisons, casts, show
+fx: float = 3.5
+fy: float = 1.25
+fx += 0.5
+fx -= 1.0
+fx *= 2.0
+fx /= 3.0
+show fx
+show -fy
+show fx + fy
+show fx * fy
+show fx > fy
+show fx < fy
+show fx == 2.0
+show fx != 2.0
+nan_v: float = 0.0 / 0.0
+show nan_v == nan_v
+show nan_v != nan_v
+show nan_v < 1.0
+show nan_v > 1.0
+show (7 as float) / 2.0
+show (3.9 as int)
+big_u: u64 = 0xFFFFFFFFFFFFFFFF
+big_f: float = big_u as float
+show big_f > 0.0
+show (1000.5 as u64)
+
+# 2. Tuples + unpack + nested tuples
+t = make_tup(4)
+show t.0
+show t.1
+show t.2
+a, b, c = t
+show a
+show b
+show c
+nt = ((10, 20), 30)
+show nt.0.0
+show nt.0.1
+show nt.1
+
+# 3. By-value raw struct pass & return (isolation check)
+v = make_vec(1.5, -2.5)
+show v.x
+show v.y
+p1: Pair
+p1.a = 1
+p1.b = 2
+p2 = mutate_pair(p1)
+show p1.a
+show p1.b
+show p2.a
+show p2.b
+
+# 4. Function pointers, non-capturing lambdas, and @abi("ms")
+show apply_op(ext_add, 12, 30)
+sq = fn(x: int) -> int = x * x
+show sq(9)
+inc_blk = fn(x: int) -> int
+    return x + 11
+end
+show inc_blk(31)
+ms_fp: MsAddFn = ms_sum5
+show ms_fp(1, 2, 3, 4, 5)
+
+# 5. len(str) and for-each over [T; N]
+s: str = "Foolish"
+show len(s)
+nums: [int; 4] = [3, 5, 7, 11]
+total: int = 0
+for val in nums
+    total += val
+end
+show total
+weighted: int = 0
+for idx, val in nums
+    weighted += idx * val
+end
+show weighted
+
+# 6. v0.9 primitives: u"..." + u16_len, bit ops, volatile_load/store, compiler_barrier
+w: *u16 = u"Hello"
+show u16_len(w)
+show clz64(0)
+show clz64(1)
+show ctz64(0)
+show ctz64(4096)
+show popcnt64(0xF0F0F0F0)
+show bswap16(0x1234)
+show bswap32(0x464C457F)
+show bswap64(0x0102030405060708)
+
+cell: u32 = 0
+pcell: *u32 = addr_of(cell)
+volatile_store(pcell, 0xCAFEBABE)
+compiler_barrier()
+show volatile_load(pcell)

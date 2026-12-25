@@ -1,0 +1,50 @@
+# Shared boot contract between Foolish UEFI bootloader and kernel (--freestanding, 0 libc)
+
+const BOOT_INFO_MAGIC: u64 = 0x464F4F4C49534831
+const BOOT_INFO_VERSION: u32 = 1
+const MAX_MEM_REGIONS: int = 32
+const EFI_SUCCESS: u64 = 0
+
+enum MemKind
+    Usable
+    Reserved
+    LoaderCode
+    LoaderData
+    Framebuffer
+    Acpi
+end
+
+@align(8)
+raw struct Framebuffer
+    base: u64
+    width: u32
+    height: u32
+    stride: u32
+    bytes_per_pixel: u32
+end
+
+static_assert sizeof(Framebuffer) == 24, "Framebuffer must be 24 bytes"
+
+@align(8)
+raw struct MemRegion
+    base: u64
+    size: u64
+    kind: u32
+    reserved: u32
+end
+
+static_assert sizeof(MemRegion) == 24, "MemRegion must be 24 bytes"
+
+@align(16)
+raw struct BootInfo
+    magic: u64
+    version: u32
+    region_count: u32
+    fb: Framebuffer
+    rsdp: u64
+    regions: [MemRegion; 32]
+end
+
+static_assert sizeof(BootInfo) == 816, "BootInfo must be 816 bytes"
+
+type KernelEntry = @abi("sysv") fn(*BootInfo)

@@ -1,0 +1,50 @@
+# fib.fooli — demonstrates functions, recursion, loops, and conditionals
+
+# Short-form helper function
+fn add(a: int, b: int) -> int = a + b
+
+# Iterative Fibonacci using a for loop
+fn fib_iter(n: int) -> int
+    if n <= 1 -> return n
+    a: int = 0
+    b: int = 1
+    for i in 2..n
+        next = add(a, b)
+        a = b
+        b = next
+    end
+    return b
+end
+
+# Recursive Fibonacci
+fn fib_rec(n: int) -> int
+    if n <= 0
+        return 0
+    else if n == 1
+        return 1
+    else
+        return fib_rec(n - 1) + fib_rec(n - 2)
+    end
+end
+
+show "First 12 Fibonacci numbers (iterative):"
+for k in 0..11
+    val = fib_iter(k)
+    show "fib({k}) = {val}"
+end
+
+r = fib_rec(10)
+show "Recursive fib(10) = {r}"
+
+# While loop check
+x = 1
+while x < 100
+    x = x * 2
+end
+show "First power of two >= 100: {x}"
+
+# Repeat loop check
+show "Done:"
+repeat 3
+    show "  ok"
+end

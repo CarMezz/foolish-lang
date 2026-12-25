@@ -1,0 +1,182 @@
+# Foolish v2.2 test suite: vtables, super, is, try/catch/finally, global heap struct, math & binary IO
+
+struct Animal
+    name: str
+    fn speak() -> str = self.name + ": ..."
+    fn legs() -> int = 4
+end
+
+struct Dog extends Animal
+    breed: str
+    fn speak() -> str = super.speak() + " woof(" + self.breed + ")"
+    fn fetch() -> str = self.name + " fetches!"
+end
+
+struct Puppy extends Dog
+    months: int
+    fn speak() -> str = super.speak() + " yip({self.months})"
+end
+
+struct Cat extends Animal
+    indoor: bool
+    fn speak() -> str = self.name + ": meow"
+end
+
+raw struct Vec3i
+    x: int
+    y: int
+    z: int
+    fn sum() -> int = self.x + self.y + self.z
+end
+
+raw struct BlockPos extends Vec3i
+    tag: int
+    fn weighted() -> int = self.sum() + self.tag * 10
+end
+
+global g_pet: Animal = null
+global g_log: str = ""
+
+fn call_speak(a: Animal) -> str = a.speak()
+
+fn test_finally_return(should_throw: bool) -> int
+    try
+        g_log = g_log + "T"
+        if should_throw
+            throw "boom"
+        end
+        return 10
+    catch _err
+        g_log = g_log + "C"
+        return 20
+    finally
+        g_log = g_log + "F"
+    end
+end
+
+fn main()
+    # 1. VTable runtime polymorphism
+    d = Dog("Rex", "shepherd")
+    p = Puppy("Pip", "corgi", 3)
+    c = Cat("Mittens", true)
+    a1: Animal = d
+    a2: Animal = p
+    a3: Animal = c
+
+    assert a1.speak() == "Rex: ... woof(shepherd)"
+    assert a2.speak() == "Pip: ... woof(corgi) yip(3)"
+    assert a3.speak() == "Mittens: meow"
+    assert call_speak(p) == "Pip: ... woof(corgi) yip(3)"
+    assert d.fetch() == "Rex fetches!"
+    assert p.legs() == 4
+
+    # Polymorphic list
+    pets: Animal[] = [d, p, c]
+    assert len(pets) == 3
+    assert pets[0].speak() == "Rex: ... woof(shepherd)"
+    assert pets[1].speak() == "Pip: ... woof(corgi) yip(3)"
+    assert pets[2].speak() == "Mittens: meow"
+
+    # 2. Global heap struct
+    g_pet = p
+    assert g_pet.speak() == "Pip: ... woof(corgi) yip(3)"
+
+    # 3. Runtime `is` checks
+    n: Animal = null
+    assert (a1 is Animal) == true
+    assert (a1 is Dog) == true
+    assert (a1 is Puppy) == false
+    assert (a1 is Cat) == false
+    assert (a2 is Animal) == true
+    assert (a2 is Dog) == true
+    assert (a2 is Puppy) == true
+    assert (a3 is Cat) == true
+    assert (a3 is Dog) == false
+    assert (n is Animal) == false
+    assert (null is Animal) == false
+
+    # 4. Polymorphism survives FTM zone/keep promotion
+    promoted: Animal = zone
+        zd = Puppy("Luna", "husky", 5)
+        keep zd
+    end
+    assert (promoted is Puppy) == true
+    assert promoted.speak() == "Luna: ... woof(husky) yip(5)"
+
+    # 5. raw struct inheritance
+    bp = BlockPos(1, 2, 3, 4)
+    assert bp.sum() == 6
+    assert bp.weighted() == 46
+
+    # 6. try / catch / finally: normal path
+    g_log = ""
+    try
+        g_log = g_log + "T"
+    catch _err
+        g_log = g_log + "C"
+    finally
+        g_log = g_log + "F"
+    end
+    assert g_log == "TF"
+
+    # caught error path
+    g_log = ""
+    try
+        g_log = g_log + "T"
+        throw "err1"
+    catch _err
+        g_log = g_log + "C"
+    finally
+        g_log = g_log + "F"
+    end
+    assert g_log == "TCF"
+
+    # rethrow inside catch still runs finally!
+    g_log = ""
+    try
+        try
+            g_log = g_log + "T"
+            throw "inner"
+        catch _err
+            g_log = g_log + "C"
+            throw "rethrow"
+        finally
+            g_log = g_log + "F"
+        end
+    catch outer
+        assert outer == "rethrow"
+        g_log = g_log + "O"
+    end
+    assert g_log == "TCFO"
+
+    # return inside try & catch runs finally!
+    g_log = ""
+    r1 = test_finally_return(false)
+    assert r1 == 10 and g_log == "TF"
+    g_log = ""
+    r2 = test_finally_return(true)
+    assert r2 == 20 and g_log == "TCF"
+
+    # 7. Math builtins & binary file IO
+    assert floor(2.9) == 2.0
+    assert ceil(2.1) == 3.0
+    assert round(2.6) == 3.0
+    assert fabs(-3.5) == 3.5
+    assert fmod(7.5, 2.0) == 1.5
+    assert fabs(sin(0.0)) < 0.0001
+    assert fabs(cos(0.0) - 1.0) < 0.0001
+    assert fabs(exp(log(2.5)) - 2.5) < 0.0001
+
+    buf = mem_alloc(8)
+    poke32(buf, 0xCAFEBABE)
+    assert mem_write_file("_v22_io.bin", buf, 8)
+    poke32(buf, 0)
+    assert mem_read_file("_v22_io.bin", buf, 8)
+    assert peek32(buf) == 0xCAFEBABE
+    mem_free(buf)
+    remove_file("_v22_io.bin")
+
+    show "FOOLISH v2.2 TESTS PASSED"
+end
+
+main()

@@ -1,0 +1,20 @@
+# Imported module with generic function and generic structs
+
+fn clamp[T](val: T, lo: T, hi: T) -> T
+    if val < lo -> return lo
+    if val > hi -> return hi
+    return val
+end
+
+raw struct Vec2[T]
+    x: T
+    y: T
+
+    fn sum() -> T = self.x + self.y
+end
+
+struct Holder[T]
+    item: T
+
+    fn get() -> T = self.item
+end

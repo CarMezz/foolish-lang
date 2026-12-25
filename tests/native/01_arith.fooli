@@ -1,0 +1,58 @@
+# tests/native/01_arith.fooli — integer widths, INT64_MIN, u64, bitwise, casts, match, assert
+
+enum Mode
+    Alpha
+    Beta
+    Gamma
+end
+
+fn classify(m: Mode) -> int
+    match m
+        case Mode.Alpha -> return 10
+        case Mode.Beta  -> return 20
+        case Mode.Gamma -> return 30
+    end
+    return -1
+end
+
+a: int = (-9223372036854775807) - 1
+b: int = 9223372036854775807
+show a
+show b
+show a + 1
+show b - 1
+
+u_max: u64 = 0xFFFFFFFFFFFFFFFF
+show u_max
+
+x8: u8 = 250
+y8: u8 = x8 + 10
+show y8
+s8: i8 = -5
+show s8 as int
+show (255 as u8) as i8
+
+w32: u32 = 0x12345678
+w32 = (~w32) & 0xFFFF
+show w32
+show (w32 << 4) >> 2
+
+assert (a < 0) and (b > 0), "signed range broken"
+assert (u_max > 0), "unsigned compare broken"
+assert (0 == 0) and (not false), "bool logic broken"
+
+show -17 / 5
+show -17 % 5
+show 0
+show true
+show false
+show classify(Mode.Alpha)
+show classify(Mode.Beta)
+show classify(Mode.Gamma)
+
+v: int = 7
+match v
+    case 1 -> show "one"
+    case 7 -> show "seven"
+    else -> show "other"
+end

@@ -1,0 +1,3688 @@
+# selfhost/x86_64.fooli — Pure Foolish x86_64 machine-code encoder (v2.4.0)
+# Supports System V AMD64 ABI & Microsoft x64 / UEFI ABI (@abi("ms")), SSE2 float (f64),
+# hosted Linux syscall & Windows KERNEL32 runtimes (0% C, 0% libc, no gcc/clang/lld),
+# hosted safety panics, bare-metal freestanding mode (0 syscalls), and RIP-relative code.
+
+import "lexer.fooli"
+import "ir.fooli"
+
+const X64_RAX = 0
+const X64_RCX = 1
+const X64_RDX = 2
+const X64_RBX = 3
+const X64_RSP = 4
+const X64_RBP = 5
+const X64_RSI = 6
+const X64_RDI = 7
+const X64_R8  = 8
+const X64_R9  = 9
+const X64_R10 = 10
+const X64_R11 = 11
+const X64_R12 = 12
+const X64_R13 = 13
+const X64_R14 = 14
+const X64_R15 = 15
+
+const X64_FIX_LABEL  = 0
+const X64_FIX_FUNC   = 1
+const X64_FIX_RODATA = 2
+const X64_FIX_GLOBAL = 3
+const X64_FIX_RTLBL  = 4
+const X64_FIX_U16STR = 5
+const X64_FIX_F64    = 6
+const X64_FIX_IAT    = 7
+
+const X64_DFIX_STR    = 0
+const X64_DFIX_U16STR = 1
+const X64_DFIX_FUNC   = 2
+
+const X64_FMT_ELF64     = 0
+const X64_FMT_PE_WIN64  = 1
+const X64_FMT_PE_UEFI64 = 2
+
+const X64_IAT_GET_STD_HANDLE   = 0
+const X64_IAT_WRITE_FILE       = 1
+const X64_IAT_EXIT_PROCESS     = 2
+const X64_IAT_LOAD_LIBRARY_A   = 3
+const X64_IAT_GET_PROC_ADDRESS = 4
+const X64_IAT_VIRTUAL_ALLOC    = 5
+const X64_IAT_VIRTUAL_FREE     = 6
+const X64_PE_IAT_REL_OFF       = 0x68
+
+const X64_HOSTED_BASE: u64    = 0x400000
+const X64_FREE_BASE: u64      = 0x100000
+const X64_PE_WIN_BASE: u64    = 0x140000000
+const X64_PE_UEFI_BASE: u64   = 0x10000000
+const X64_PAGE_SIZE           = 0x1000
+
+const X64_F64_SIGN_MASK: u64  = 0x8000000000000000
+const X64_F64_ABS_MASK: u64   = 0x7FFFFFFFFFFFFFFF
+const X64_F64_TWO63: u64      = 0x43E0000000000000
+const X64_F64_ONE: u64        = 0x3FF0000000000000
+const X64_F64_TEN: u64        = 0x4024000000000000
+const X64_F64_1E4: u64        = 0x40C3880000000000
+const X64_F64_1E6: u64        = 0x412E848000000000
+const X64_F64_1E15: u64       = 0x430C6BF526340000
+const X64_F64_1E16: u64       = 0x4341C37937E08000
+const X64_F64_1EM4: u64       = 0x3F1A36E2EB1C432D
+const X64_F64_1EM16: u64      = 0x3C9CD2B297D889BC
+const X64_F64_HALF: u64       = 0x3FE0000000000000
+
+struct X64Fixup
+    kind: int
+    patch_off: int
+    next_off: int
+    target_id: int
+    target_name: str
+end
+
+struct X64DataFixup
+    kind: int
+    data_off: int
+    target_id: int
+    target_name: str
+end
+
+struct X64Sym
+    name: str
+    export_name: str
+    off: int
+    size: int
+    is_exported: bool
+end
+
+struct X64GlobalSym
+    name: str
+    is_bss: bool
+    off: int
+    size: int
+end
+
+struct X64CodeResult
+    ok: bool
+    freestanding: bool
+    fmt: int
+    base_vaddr: u64
+    text_off: int
+    text_vaddr: u64
+    entry_vaddr: u64
+    rodata_off: int
+    rodata_vaddr: u64
+    data_off: int
+    data_vaddr: u64
+    bss_vaddr: u64
+    bss_size: int
+    has_rw_seg: bool
+    idata_rva: u64
+    reloc_rvas: u32[]
+    text: u8[]
+    rodata: u8[]
+    data: u8[]
+    syms: X64Sym[]
+    global_syms: X64GlobalSym[]
+end
+
+struct X64Encoder
+    fmt: int
+    is_win64: bool
+    freestanding: bool
+    opt_enabled: bool
+    reg_vreg: int[]
+    text: u8[]
+    rodata: u8[]
+    data: u8[]
+    fixups: X64Fixup[]
+    data_fixups: X64DataFixup[]
+    syms: X64Sym[]
+    sym_hash_idx: int[]
+    sym_hash_cap: int
+    global_syms: X64GlobalSym[]
+    rodata_offs: int[]
+    rodata_u16_offs: int[]
+    rodata_f64_offs: int[]
+    global_is_bss: bool[]
+    global_offs: int[]
+    bss_size: int
+    bss_rel_off: int
+    cur_label_offs: int[]
+    rt_label_offs: int[]
+    base_vaddr: u64
+    text_off: int
+    text_vaddr: u64
+    rodata_off: int
+    rodata_vaddr: u64
+    data_off: int
+    data_vaddr: u64
+    bss_vaddr: u64
+    idata_rva: u64
+    has_rw_seg: bool
+    panic_prefix_off: int
+    panic_nl_off: int
+    panic_null_off: int
+    panic_null_len: int
+    panic_oob_off: int
+    panic_oob_len: int
+    panic_div0_off: int
+    panic_div0_len: int
+    panic_divov_off: int
+    panic_divov_len: int
+end
+
+# ---- Byte Buffer Primitives ----
+
+fn x64_b(buf: u8[], v: int)
+    push(buf, (v & 255) as u8)
+end
+
+fn x64_u16(buf: u8[], v: int)
+    x64_b(buf, v & 255)
+    x64_b(buf, (v >> 8) & 255)
+end
+
+fn x64_u32(buf: u8[], v: int)
+    uv = v as u64
+    x64_b(buf, (uv & 255) as int)
+    x64_b(buf, ((uv >> 8) & 255) as int)
+    x64_b(buf, ((uv >> 16) & 255) as int)
+    x64_b(buf, ((uv >> 24) & 255) as int)
+end
+
+fn x64_u64(buf: u8[], uv: u64)
+    x64_b(buf, (uv & 255) as int)
+    x64_b(buf, ((uv >> 8) & 255) as int)
+    x64_b(buf, ((uv >> 16) & 255) as int)
+    x64_b(buf, ((uv >> 24) & 255) as int)
+    x64_b(buf, ((uv >> 32) & 255) as int)
+    x64_b(buf, ((uv >> 40) & 255) as int)
+    x64_b(buf, ((uv >> 48) & 255) as int)
+    x64_b(buf, ((uv >> 56) & 255) as int)
+end
+
+fn x64_patch_i32(buf: u8[], off: int, val: int)
+    uv = val as u64
+    buf[off + 0] = (uv & 255) as u8
+    buf[off + 1] = ((uv >> 8) & 255) as u8
+    buf[off + 2] = ((uv >> 16) & 255) as u8
+    buf[off + 3] = ((uv >> 24) & 255) as u8
+end
+
+fn x64_patch_u64(buf: u8[], off: int, uv: u64)
+    buf[off + 0] = (uv & 255) as u8
+    buf[off + 1] = ((uv >> 8) & 255) as u8
+    buf[off + 2] = ((uv >> 16) & 255) as u8
+    buf[off + 3] = ((uv >> 24) & 255) as u8
+    buf[off + 4] = ((uv >> 32) & 255) as u8
+    buf[off + 5] = ((uv >> 40) & 255) as u8
+    buf[off + 6] = ((uv >> 48) & 255) as u8
+    buf[off + 7] = ((uv >> 56) & 255) as u8
+end
+
+fn x64_pad(buf: u8[], align: int, fill_byte: int)
+    if align <= 1 -> return
+    while (len(buf) % align) != 0
+        x64_b(buf, fill_byte)
+    end
+end
+
+fn x64_rodata_append_cstr(enc: X64Encoder, s: str) -> int
+    off = len(enc.rodata)
+    n = len(s)
+    i = 0
+    while i < n
+        x64_b(enc.rodata, ord(substr(s, i, 1)))
+        i += 1
+    end
+    x64_b(enc.rodata, 0)
+    return off
+end
+
+# ---- REX / ModRM Helpers ----
+
+fn x64_rex(w: int, r: int, x: int, b: int) -> int
+    return 0x40 | ((w & 1) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1)
+end
+
+fn x64_opt_rex(buf: u8[], w: int, r: int, x: int, b: int)
+    if w != 0 or r != 0 or x != 0 or b != 0
+        x64_b(buf, x64_rex(w, r, x, b))
+    end
+end
+
+fn x64_modrm(mod_v: int, reg: int, rm: int) -> int
+    return ((mod_v & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+end
+
+fn x64_modrm_rbp(buf: u8[], reg: int, disp: int)
+    if disp >= -128 and disp <= 127
+        x64_b(buf, x64_modrm(1, reg, 5))
+        x64_b(buf, disp)
+    else
+        x64_b(buf, x64_modrm(2, reg, 5))
+        x64_u32(buf, disp)
+    end
+end
+
+fn x64_modrm_ind(buf: u8[], reg: int, base: int)
+    low = base & 7
+    if low == 4
+        x64_b(buf, x64_modrm(0, reg, 4))
+        x64_b(buf, 0x24)
+    else if low == 5
+        x64_b(buf, x64_modrm(1, reg, 5))
+        x64_b(buf, 0)
+    else
+        x64_b(buf, x64_modrm(0, reg, low))
+    end
+end
+
+# ---- Scalar Instruction Emitters ----
+
+fn x64_nop(buf: u8[])
+    x64_b(buf, 0x90)
+end
+
+fn x64_ret(buf: u8[])
+    x64_b(buf, 0xC3)
+end
+
+fn x64_syscall(buf: u8[])
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x05)
+end
+
+fn x64_ud2(buf: u8[])
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x0B)
+end
+
+fn x64_push(buf: u8[], r: int)
+    if r >= 8 -> x64_b(buf, 0x41)
+    x64_b(buf, 0x50 + (r & 7))
+end
+
+fn x64_pop(buf: u8[], r: int)
+    if r >= 8 -> x64_b(buf, 0x41)
+    x64_b(buf, 0x58 + (r & 7))
+end
+
+fn x64_mov_rr64(buf: u8[], dst: int, src: int)
+    x64_b(buf, x64_rex(1, src >> 3, 0, dst >> 3))
+    x64_b(buf, 0x89)
+    x64_b(buf, x64_modrm(3, src & 7, dst & 7))
+end
+
+fn x64_xor_rr32(buf: u8[], dst: int, src: int)
+    x64_opt_rex(buf, 0, src >> 3, 0, dst >> 3)
+    x64_b(buf, 0x31)
+    x64_b(buf, x64_modrm(3, src & 7, dst & 7))
+end
+
+fn x64_mov_ri64(buf: u8[], dst: int, uv: u64)
+    if uv == 0
+        x64_xor_rr32(buf, dst, dst)
+        return
+    end
+    if uv <= 0xFFFFFFFF
+        x64_opt_rex(buf, 0, 0, 0, dst >> 3)
+        x64_b(buf, 0xB8 + (dst & 7))
+        x64_u32(buf, uv as int)
+        return
+    end
+    if uv >= 0xFFFFFFFF80000000
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+        x64_b(buf, 0xC7)
+        x64_b(buf, x64_modrm(3, 0, dst & 7))
+        x64_u32(buf, uv as int)
+        return
+    end
+    x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+    x64_b(buf, 0xB8 + (dst & 7))
+    x64_u64(buf, uv)
+end
+
+fn x64_mov_ri32(buf: u8[], dst: int, val: int)
+    x64_opt_rex(buf, 0, 0, 0, dst >> 3)
+    x64_b(buf, 0xB8 + (dst & 7))
+    x64_u32(buf, val)
+end
+
+fn x64_mov_r_rbp(buf: u8[], dst: int, disp: int)
+    x64_b(buf, x64_rex(1, dst >> 3, 0, 0))
+    x64_b(buf, 0x8B)
+    x64_modrm_rbp(buf, dst & 7, disp)
+end
+
+fn x64_mov_rbp_r(buf: u8[], disp: int, src: int)
+    x64_b(buf, x64_rex(1, src >> 3, 0, 0))
+    x64_b(buf, 0x89)
+    x64_modrm_rbp(buf, src & 7, disp)
+end
+
+fn x64_lea_r_rbp(buf: u8[], dst: int, disp: int)
+    x64_b(buf, x64_rex(1, dst >> 3, 0, 0))
+    x64_b(buf, 0x8D)
+    x64_modrm_rbp(buf, dst & 7, disp)
+end
+
+fn x64_lea_r_rip(enc: X64Encoder, dst: int, fix_kind: int, target_id: int, target_name: str)
+    x64_b(enc.text, x64_rex(1, dst >> 3, 0, 0))
+    x64_b(enc.text, 0x8D)
+    x64_b(enc.text, x64_modrm(0, dst & 7, 5))
+    po = len(enc.text)
+    x64_u32(enc.text, 0)
+    push(enc.fixups, X64Fixup(fix_kind, po, po + 4, target_id, target_name))
+end
+
+fn x64_call_iat(enc: X64Encoder, iat_slot: int)
+    x64_b(enc.text, 0xFF)
+    x64_b(enc.text, 0x15)
+    po = len(enc.text)
+    x64_u32(enc.text, 0)
+    push(enc.fixups, X64Fixup(X64_FIX_IAT, po, po + 4, iat_slot, ""))
+end
+
+fn x64_jmp_iat(enc: X64Encoder, iat_slot: int)
+    x64_b(enc.text, 0xFF)
+    x64_b(enc.text, 0x25)
+    po = len(enc.text)
+    x64_u32(enc.text, 0)
+    push(enc.fixups, X64Fixup(X64_FIX_IAT, po, po + 4, iat_slot, ""))
+end
+
+fn x64_call_reg(buf: u8[], reg: int)
+    x64_opt_rex(buf, 0, 0, 0, reg >> 3)
+    x64_b(buf, 0xFF)
+    x64_b(buf, x64_modrm(3, 2, reg & 7))
+end
+
+fn x64_fits_i32(uv: u64) -> bool
+    return (uv <= 0x7FFFFFFF) or (uv >= 0xFFFFFFFF80000000)
+end
+
+fn x64_alu_r_imm32(buf: u8[], ext: int, dst: int, imm: int)
+    if imm >= -128 and imm <= 127
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+        x64_b(buf, 0x83)
+        x64_b(buf, x64_modrm(3, ext, dst & 7))
+        x64_b(buf, imm)
+    else
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+        x64_b(buf, 0x81)
+        x64_b(buf, x64_modrm(3, ext, dst & 7))
+        x64_u32(buf, imm)
+    end
+end
+
+fn x64_shift_r_imm8(buf: u8[], ext: int, dst: int, ty: IrTypeKind, sh: int)
+    if sh == 0 -> return
+    if ir_ty_size(ty) <= 4
+        x64_opt_rex(buf, 0, 0, 0, dst >> 3)
+    else
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+    end
+    if sh == 1
+        x64_b(buf, 0xD1)
+        x64_b(buf, x64_modrm(3, ext, dst & 7))
+    else
+        x64_b(buf, 0xC1)
+        x64_b(buf, x64_modrm(3, ext, dst & 7))
+        x64_b(buf, sh)
+    end
+end
+
+fn x64_rc_inv_all(enc: X64Encoder)
+    ri = 0
+    while ri < 16
+        enc.reg_vreg[ri] = -1
+        ri += 1
+    end
+end
+
+fn x64_rc_inv_reg(enc: X64Encoder, reg: int)
+    enc.reg_vreg[reg] = -1
+end
+
+fn x64_rc_set(enc: X64Encoder, reg: int, vreg: int)
+    if not enc.opt_enabled or vreg < 0 -> return
+    ri = 0
+    while ri < 16
+        if enc.reg_vreg[ri] == vreg -> enc.reg_vreg[ri] = -1
+        ri += 1
+    end
+    enc.reg_vreg[reg] = vreg
+end
+
+fn x64_rc_load(enc: X64Encoder, dst: int, vreg: int, disp: int)
+    if enc.opt_enabled and vreg >= 0
+        if enc.reg_vreg[dst] == vreg -> return
+        cands: int[] = [0, 1, 2, 8, 9, 10, 11]
+        ci = 0
+        while ci < len(cands)
+            cr = cands[ci]
+            if enc.reg_vreg[cr] == vreg
+                x64_mov_rr64(enc.text, dst, cr)
+                enc.reg_vreg[dst] = vreg
+                return
+            end
+            ci += 1
+        end
+    end
+    x64_mov_r_rbp(enc.text, dst, disp)
+    if enc.opt_enabled and vreg >= 0
+        enc.reg_vreg[dst] = vreg
+    else
+        enc.reg_vreg[dst] = -1
+    end
+end
+
+fn x64_rc_store(enc: X64Encoder, reg: int, vreg: int, disp: int)
+    x64_mov_rbp_r(enc.text, disp, reg)
+    x64_rc_set(enc, reg, vreg)
+end
+
+fn x64_add_r_imm32(buf: u8[], dst: int, imm: int)
+    if imm >= -128 and imm <= 127
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+        x64_b(buf, 0x83)
+        x64_b(buf, x64_modrm(3, 0, dst & 7))
+        x64_b(buf, imm)
+    else
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+        x64_b(buf, 0x81)
+        x64_b(buf, x64_modrm(3, 0, dst & 7))
+        x64_u32(buf, imm)
+    end
+end
+
+fn x64_sub_r_imm32(buf: u8[], dst: int, imm: int)
+    if imm >= -128 and imm <= 127
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+        x64_b(buf, 0x83)
+        x64_b(buf, x64_modrm(3, 5, dst & 7))
+        x64_b(buf, imm)
+    else
+        x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+        x64_b(buf, 0x81)
+        x64_b(buf, x64_modrm(3, 5, dst & 7))
+        x64_u32(buf, imm)
+    end
+end
+
+fn x64_and_r_imm8(buf: u8[], dst: int, imm: int)
+    x64_b(buf, x64_rex(1, 0, 0, dst >> 3))
+    x64_b(buf, 0x83)
+    x64_b(buf, x64_modrm(3, 4, dst & 7))
+    x64_b(buf, imm)
+end
+
+fn x64_alu_rr64(buf: u8[], opcode: int, dst: int, src: int)
+    x64_b(buf, x64_rex(1, src >> 3, 0, dst >> 3))
+    x64_b(buf, opcode)
+    x64_b(buf, x64_modrm(3, src & 7, dst & 7))
+end
+
+fn x64_imul_rr64(buf: u8[], dst: int, src: int)
+    x64_b(buf, x64_rex(1, dst >> 3, 0, src >> 3))
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0xAF)
+    x64_b(buf, x64_modrm(3, dst & 7, src & 7))
+end
+
+fn x64_test_rr64(buf: u8[], a: int, b: int)
+    x64_b(buf, x64_rex(1, b >> 3, 0, a >> 3))
+    x64_b(buf, 0x85)
+    x64_b(buf, x64_modrm(3, b & 7, a & 7))
+end
+
+fn x64_test_r_imm32(buf: u8[], r: int, imm: int)
+    x64_b(buf, x64_rex(1, 0, 0, r >> 3))
+    x64_b(buf, 0xF7)
+    x64_b(buf, x64_modrm(3, 0, r & 7))
+    x64_u32(buf, imm)
+end
+
+fn x64_cmp_rr64(buf: u8[], lhs: int, rhs: int)
+    x64_b(buf, x64_rex(1, rhs >> 3, 0, lhs >> 3))
+    x64_b(buf, 0x39)
+    x64_b(buf, x64_modrm(3, rhs & 7, lhs & 7))
+end
+
+fn x64_setcc_reg(buf: u8[], cc_op: int, reg: int)
+    x64_b(buf, 0x0F)
+    x64_b(buf, cc_op)
+    x64_b(buf, x64_modrm(3, 0, reg & 7))
+end
+
+fn x64_setcc_al(buf: u8[], cc_op: int)
+    x64_setcc_reg(buf, cc_op, X64_RAX)
+end
+
+fn x64_movzx_eax_al(buf: u8[])
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0xB6)
+    x64_b(buf, 0xC0)
+end
+
+# ---- SSE2 Instruction Emitters ----
+
+fn x64_movq_xmm_r(buf: u8[], xmm: int, r: int)
+    x64_b(buf, 0x66)
+    x64_b(buf, x64_rex(1, xmm >> 3, 0, r >> 3))
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x6E)
+    x64_b(buf, x64_modrm(3, xmm & 7, r & 7))
+end
+
+fn x64_movq_r_xmm(buf: u8[], r: int, xmm: int)
+    x64_b(buf, 0x66)
+    x64_b(buf, x64_rex(1, xmm >> 3, 0, r >> 3))
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x7E)
+    x64_b(buf, x64_modrm(3, xmm & 7, r & 7))
+end
+
+fn x64_movsd_xmm_rbp(buf: u8[], xmm: int, disp: int)
+    x64_b(buf, 0xF2)
+    x64_opt_rex(buf, 0, xmm >> 3, 0, 0)
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x10)
+    x64_modrm_rbp(buf, xmm & 7, disp)
+end
+
+fn x64_movsd_rbp_xmm(buf: u8[], disp: int, xmm: int)
+    x64_b(buf, 0xF2)
+    x64_opt_rex(buf, 0, xmm >> 3, 0, 0)
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x11)
+    x64_modrm_rbp(buf, xmm & 7, disp)
+end
+
+fn x64_sse2_rr(buf: u8[], prefix: int, op2: int, dst_xmm: int, src_xmm: int)
+    if prefix != 0 -> x64_b(buf, prefix)
+    x64_opt_rex(buf, 0, dst_xmm >> 3, 0, src_xmm >> 3)
+    x64_b(buf, 0x0F)
+    x64_b(buf, op2)
+    x64_b(buf, x64_modrm(3, dst_xmm & 7, src_xmm & 7))
+end
+
+fn x64_addsd(buf: u8[], dst: int, src: int)
+    x64_sse2_rr(buf, 0xF2, 0x58, dst, src)
+end
+
+fn x64_subsd(buf: u8[], dst: int, src: int)
+    x64_sse2_rr(buf, 0xF2, 0x5C, dst, src)
+end
+
+fn x64_mulsd(buf: u8[], dst: int, src: int)
+    x64_sse2_rr(buf, 0xF2, 0x59, dst, src)
+end
+
+fn x64_divsd(buf: u8[], dst: int, src: int)
+    x64_sse2_rr(buf, 0xF2, 0x5E, dst, src)
+end
+
+fn x64_xorpd(buf: u8[], dst: int, src: int)
+    x64_sse2_rr(buf, 0x66, 0x57, dst, src)
+end
+
+fn x64_ucomisd(buf: u8[], lhs: int, rhs: int)
+    x64_sse2_rr(buf, 0x66, 0x2E, lhs, rhs)
+end
+
+fn x64_cvtsi2sd_r64(buf: u8[], xmm: int, r: int)
+    x64_b(buf, 0xF2)
+    x64_b(buf, x64_rex(1, xmm >> 3, 0, r >> 3))
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x2A)
+    x64_b(buf, x64_modrm(3, xmm & 7, r & 7))
+end
+
+fn x64_cvttsd2si_r64(buf: u8[], r: int, xmm: int)
+    x64_b(buf, 0xF2)
+    x64_b(buf, x64_rex(1, r >> 3, 0, xmm >> 3))
+    x64_b(buf, 0x0F)
+    x64_b(buf, 0x2C)
+    x64_b(buf, x64_modrm(3, r & 7, xmm & 7))
+end
+
+fn x64_load_ind(buf: u8[], dst: int, base: int, ty: IrTypeKind)
+    match ty
+        case IrTypeKind.IrU8
+            x64_opt_rex(buf, 0, dst >> 3, 0, base >> 3)
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xB6)
+            x64_modrm_ind(buf, dst & 7, base)
+        case IrTypeKind.IrBool
+            x64_opt_rex(buf, 0, dst >> 3, 0, base >> 3)
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xB6)
+            x64_modrm_ind(buf, dst & 7, base)
+        case IrTypeKind.IrI8
+            x64_b(buf, x64_rex(1, dst >> 3, 0, base >> 3))
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xBE)
+            x64_modrm_ind(buf, dst & 7, base)
+        case IrTypeKind.IrU16
+            x64_opt_rex(buf, 0, dst >> 3, 0, base >> 3)
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xB7)
+            x64_modrm_ind(buf, dst & 7, base)
+        case IrTypeKind.IrI16
+            x64_b(buf, x64_rex(1, dst >> 3, 0, base >> 3))
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xBF)
+            x64_modrm_ind(buf, dst & 7, base)
+        case IrTypeKind.IrU32
+            x64_opt_rex(buf, 0, dst >> 3, 0, base >> 3)
+            x64_b(buf, 0x8B)
+            x64_modrm_ind(buf, dst & 7, base)
+        case IrTypeKind.IrI32
+            x64_b(buf, x64_rex(1, dst >> 3, 0, base >> 3))
+            x64_b(buf, 0x63)
+            x64_modrm_ind(buf, dst & 7, base)
+        else
+            x64_b(buf, x64_rex(1, dst >> 3, 0, base >> 3))
+            x64_b(buf, 0x8B)
+            x64_modrm_ind(buf, dst & 7, base)
+    end
+end
+
+fn x64_store_ind(buf: u8[], base: int, src: int, ty: IrTypeKind)
+    sz = ir_ty_size(ty)
+    if sz == 1
+        if src >= 4 or base >= 8
+            x64_b(buf, x64_rex(0, src >> 3, 0, base >> 3))
+        end
+        x64_b(buf, 0x88)
+        x64_modrm_ind(buf, src & 7, base)
+    else if sz == 2
+        x64_b(buf, 0x66)
+        x64_opt_rex(buf, 0, src >> 3, 0, base >> 3)
+        x64_b(buf, 0x89)
+        x64_modrm_ind(buf, src & 7, base)
+    else if sz == 4
+        x64_opt_rex(buf, 0, src >> 3, 0, base >> 3)
+        x64_b(buf, 0x89)
+        x64_modrm_ind(buf, src & 7, base)
+    else
+        x64_b(buf, x64_rex(1, src >> 3, 0, base >> 3))
+        x64_b(buf, 0x89)
+        x64_modrm_ind(buf, src & 7, base)
+    end
+end
+
+fn x64_normalize_rax(buf: u8[], ty: IrTypeKind)
+    match ty
+        case IrTypeKind.IrBool
+            x64_test_rr64(buf, X64_RAX, X64_RAX)
+            x64_setcc_al(buf, 0x95) # setne al
+            x64_movzx_eax_al(buf)
+        case IrTypeKind.IrU8
+            x64_movzx_eax_al(buf)
+        case IrTypeKind.IrI8
+            x64_b(buf, 0x48)
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xBE)
+            x64_b(buf, 0xC0) # movsx rax, al
+        case IrTypeKind.IrU16
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xB7)
+            x64_b(buf, 0xC0) # movzx eax, ax
+        case IrTypeKind.IrI16
+            x64_b(buf, 0x48)
+            x64_b(buf, 0x0F)
+            x64_b(buf, 0xBF)
+            x64_b(buf, 0xC0) # movsx rax, ax
+        case IrTypeKind.IrU32
+            x64_b(buf, 0x89)
+            x64_b(buf, 0xC0) # mov eax, eax
+        case IrTypeKind.IrI32
+            x64_b(buf, 0x48)
+            x64_b(buf, 0x63)
+            x64_b(buf, 0xC0) # movsxd rax, eax
+    end
+end
+
+fn x64_jmp_fix(enc: X64Encoder, fix_kind: int, target_id: int, target_name: str)
+    x64_b(enc.text, 0xE9)
+    po = len(enc.text)
+    x64_u32(enc.text, 0)
+    push(enc.fixups, X64Fixup(fix_kind, po, po + 4, target_id, target_name))
+end
+
+fn x64_jcc_fix(enc: X64Encoder, cc_op2: int, fix_kind: int, target_id: int)
+    x64_b(enc.text, 0x0F)
+    x64_b(enc.text, cc_op2)
+    po = len(enc.text)
+    x64_u32(enc.text, 0)
+    push(enc.fixups, X64Fixup(fix_kind, po, po + 4, target_id, ""))
+end
+
+fn x64_call_fix(enc: X64Encoder, target_name: str)
+    x64_b(enc.text, 0xE8)
+    po = len(enc.text)
+    x64_u32(enc.text, 0)
+    push(enc.fixups, X64Fixup(X64_FIX_FUNC, po, po + 4, -1, target_name))
+end
+
+fn x64_emit_asm_simple(buf: u8[], mnem: str)
+    if mnem == "nop"
+        x64_b(buf, 0x90)
+    else if mnem == "hlt"
+        x64_b(buf, 0xF4)
+    else if mnem == "cli"
+        x64_b(buf, 0xFA)
+    else if mnem == "sti"
+        x64_b(buf, 0xFB)
+    else if mnem == "cld"
+        x64_b(buf, 0xFC)
+    else if mnem == "std"
+        x64_b(buf, 0xFD)
+    else if mnem == "pause"
+        x64_b(buf, 0xF3)
+        x64_b(buf, 0x90)
+    else if mnem == "lfence"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0xAE)
+        x64_b(buf, 0xE8)
+    else if mnem == "sfence"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0xAE)
+        x64_b(buf, 0xF8)
+    else if mnem == "mfence"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0xAE)
+        x64_b(buf, 0xF0)
+    else if mnem == "cpuid"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0xA2)
+    else if mnem == "rdtsc"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0x31)
+    else if mnem == "rdmsr"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0x32)
+    else if mnem == "wrmsr"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0x30)
+    else if mnem == "wbinvd"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0x09)
+    else if mnem == "iretq"
+        x64_b(buf, 0x48)
+        x64_b(buf, 0xCF)
+    else if mnem == "ret"
+        x64_b(buf, 0xC3)
+    else if mnem == "ud2"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0x0B)
+    else if mnem == "int3"
+        x64_b(buf, 0xCC)
+    else if mnem == "syscall"
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0x05)
+    else if mnem == "sysretq"
+        x64_b(buf, 0x48)
+        x64_b(buf, 0x0F)
+        x64_b(buf, 0x07)
+    end
+end
+
+fn x64_emit_asm_ext(enc: X64Encoder, info: IrAsmExtInfo, vreg_offs: int[])
+    buf = enc.text
+    mask = info.save_mask
+    if (mask & 1) != 0 -> x64_push(buf, X64_RBX)
+    if (mask & 2) != 0 -> x64_push(buf, X64_R12)
+    if (mask & 4) != 0 -> x64_push(buf, X64_R13)
+    if (mask & 8) != 0 -> x64_push(buf, X64_R14)
+    if (mask & 16) != 0 -> x64_push(buf, X64_R15)
+
+    oi = 0
+    while oi < len(info.ops)
+        op = info.ops[oi]
+        if (not op.is_imm) and (op.kind == AsmOpKind.AsmOpIn or op.kind == AsmOpKind.AsmOpInout)
+            x64_mov_r_rbp(buf, op.reg_id, 0 - vreg_offs[op.in_vreg])
+        end
+        oi += 1
+    end
+
+    si = 0
+    while si < len(info.stmts)
+        st = info.stmts[si]
+        match st.kind
+            case IrAsmStmtKind.AsmStmtSimple
+                x64_emit_asm_simple(buf, st.name)
+            case IrAsmStmtKind.AsmStmtMovRR
+                if st.width == 8
+                    x64_mov_rr64(buf, st.dst_reg, st.src_reg)
+                else if st.width == 4
+                    x64_opt_rex(buf, 0, st.src_reg >> 3, 0, st.dst_reg >> 3)
+                    x64_b(buf, 0x89)
+                    x64_b(buf, x64_modrm(3, st.src_reg & 7, st.dst_reg & 7))
+                else if st.width == 2
+                    x64_b(buf, 0x66)
+                    x64_opt_rex(buf, 0, st.src_reg >> 3, 0, st.dst_reg >> 3)
+                    x64_b(buf, 0x89)
+                    x64_b(buf, x64_modrm(3, st.src_reg & 7, st.dst_reg & 7))
+                else
+                    if st.src_reg >= 4 or st.dst_reg >= 4
+                        x64_b(buf, x64_rex(0, st.src_reg >> 3, 0, st.dst_reg >> 3))
+                    end
+                    x64_b(buf, 0x88)
+                    x64_b(buf, x64_modrm(3, st.src_reg & 7, st.dst_reg & 7))
+                end
+            case IrAsmStmtKind.AsmStmtMovRI
+                if st.width == 8
+                    x64_mov_ri64(buf, st.dst_reg, st.imm)
+                else if st.width == 4
+                    x64_mov_ri32(buf, st.dst_reg, st.imm as int)
+                else if st.width == 2
+                    x64_b(buf, 0x66)
+                    x64_opt_rex(buf, 0, 0, 0, st.dst_reg >> 3)
+                    x64_b(buf, 0xB8 + (st.dst_reg & 7))
+                    x64_u16(buf, (st.imm & 0xFFFF) as int)
+                else
+                    if st.dst_reg >= 4
+                        x64_b(buf, x64_rex(0, 0, 0, st.dst_reg >> 3))
+                    end
+                    x64_b(buf, 0xB0 + (st.dst_reg & 7))
+                    x64_b(buf, (st.imm & 0xFF) as int)
+                end
+            case IrAsmStmtKind.AsmStmtMovFromCR
+                x64_opt_rex(buf, 0, 0, 0, st.dst_reg >> 3)
+                x64_b(buf, 0x0F)
+                x64_b(buf, 0x20)
+                x64_b(buf, x64_modrm(3, st.cr_num, st.dst_reg & 7))
+            case IrAsmStmtKind.AsmStmtMovToCR
+                x64_opt_rex(buf, 0, 0, 0, st.src_reg >> 3)
+                x64_b(buf, 0x0F)
+                x64_b(buf, 0x22)
+                x64_b(buf, x64_modrm(3, st.cr_num, st.src_reg & 7))
+            case IrAsmStmtKind.AsmStmtAluRR
+                op64 = 0x01
+                if st.op_code == 1 -> op64 = 0x29
+                if st.op_code == 2 -> op64 = 0x31
+                if st.op_code == 3 -> op64 = 0x87
+                if st.width == 8
+                    x64_alu_rr64(buf, op64, st.dst_reg, st.src_reg)
+                else if st.width == 4
+                    x64_opt_rex(buf, 0, st.src_reg >> 3, 0, st.dst_reg >> 3)
+                    x64_b(buf, op64)
+                    x64_b(buf, x64_modrm(3, st.src_reg & 7, st.dst_reg & 7))
+                else if st.width == 2
+                    x64_b(buf, 0x66)
+                    x64_opt_rex(buf, 0, st.src_reg >> 3, 0, st.dst_reg >> 3)
+                    x64_b(buf, op64)
+                    x64_b(buf, x64_modrm(3, st.src_reg & 7, st.dst_reg & 7))
+                else
+                    if st.src_reg >= 4 or st.dst_reg >= 4
+                        x64_b(buf, x64_rex(0, st.src_reg >> 3, 0, st.dst_reg >> 3))
+                    end
+                    x64_b(buf, op64 - 1)
+                    x64_b(buf, x64_modrm(3, st.src_reg & 7, st.dst_reg & 7))
+                end
+            case IrAsmStmtKind.AsmStmtAluRI
+                ext = 0
+                op64 = 0x01
+                if st.op_code == 1
+                    ext = 5
+                    op64 = 0x29
+                end
+                if st.op_code == 2
+                    ext = 6
+                    op64 = 0x31
+                end
+                if st.width == 8
+                    if x64_fits_i32(st.imm)
+                        x64_alu_r_imm32(buf, ext, st.dst_reg, st.imm as int)
+                    else
+                        x64_push(buf, X64_R12)
+                        x64_mov_ri64(buf, X64_R12, st.imm)
+                        x64_alu_rr64(buf, op64, st.dst_reg, X64_R12)
+                        x64_pop(buf, X64_R12)
+                    end
+                else if st.width == 4
+                    iv = st.imm as int
+                    if iv >= -128 and iv <= 127
+                        x64_opt_rex(buf, 0, 0, 0, st.dst_reg >> 3)
+                        x64_b(buf, 0x83)
+                        x64_b(buf, x64_modrm(3, ext, st.dst_reg & 7))
+                        x64_b(buf, iv)
+                    else
+                        x64_opt_rex(buf, 0, 0, 0, st.dst_reg >> 3)
+                        x64_b(buf, 0x81)
+                        x64_b(buf, x64_modrm(3, ext, st.dst_reg & 7))
+                        x64_u32(buf, iv)
+                    end
+                else if st.width == 2
+                    iv = (st.imm & 0xFFFF) as int
+                    x64_b(buf, 0x66)
+                    if iv <= 127 or iv >= 0xFF80
+                        x64_opt_rex(buf, 0, 0, 0, st.dst_reg >> 3)
+                        x64_b(buf, 0x83)
+                        x64_b(buf, x64_modrm(3, ext, st.dst_reg & 7))
+                        x64_b(buf, iv & 255)
+                    else
+                        x64_opt_rex(buf, 0, 0, 0, st.dst_reg >> 3)
+                        x64_b(buf, 0x81)
+                        x64_b(buf, x64_modrm(3, ext, st.dst_reg & 7))
+                        x64_u16(buf, iv)
+                    end
+                else
+                    if st.dst_reg >= 4
+                        x64_b(buf, x64_rex(0, 0, 0, st.dst_reg >> 3))
+                    end
+                    x64_b(buf, 0x80)
+                    x64_b(buf, x64_modrm(3, ext, st.dst_reg & 7))
+                    x64_b(buf, (st.imm & 0xFF) as int)
+                end
+            case IrAsmStmtKind.AsmStmtInPort
+                if st.port_is_imm
+                    if st.width == 1
+                        x64_b(buf, 0xE4)
+                        x64_b(buf, st.port_imm & 255)
+                        x64_movzx_eax_al(buf)
+                    else if st.width == 2
+                        x64_b(buf, 0x66)
+                        x64_b(buf, 0xE5)
+                        x64_b(buf, st.port_imm & 255)
+                        x64_b(buf, 0x0F)
+                        x64_b(buf, 0xB7)
+                        x64_b(buf, 0xC0)
+                    else
+                        x64_b(buf, 0xE5)
+                        x64_b(buf, st.port_imm & 255)
+                    end
+                else
+                    if st.port_reg != X64_RDX
+                        x64_mov_rr64(buf, X64_RDX, st.port_reg)
+                    end
+                    if st.width == 1
+                        x64_b(buf, 0xEC)
+                        x64_movzx_eax_al(buf)
+                    else if st.width == 2
+                        x64_b(buf, 0x66)
+                        x64_b(buf, 0xED)
+                        x64_b(buf, 0x0F)
+                        x64_b(buf, 0xB7)
+                        x64_b(buf, 0xC0)
+                    else
+                        x64_b(buf, 0xED)
+                    end
+                end
+                if st.dst_reg != X64_RAX
+                    x64_mov_rr64(buf, st.dst_reg, X64_RAX)
+                end
+            case IrAsmStmtKind.AsmStmtOutPort
+                if st.src_reg != X64_RAX
+                    x64_mov_rr64(buf, X64_RAX, st.src_reg)
+                end
+                if st.port_is_imm
+                    if st.width == 1
+                        x64_b(buf, 0xE6)
+                        x64_b(buf, st.port_imm & 255)
+                    else if st.width == 2
+                        x64_b(buf, 0x66)
+                        x64_b(buf, 0xE7)
+                        x64_b(buf, st.port_imm & 255)
+                    else
+                        x64_b(buf, 0xE7)
+                        x64_b(buf, st.port_imm & 255)
+                    end
+                else
+                    if st.port_reg != X64_RDX
+                        x64_mov_rr64(buf, X64_RDX, st.port_reg)
+                    end
+                    if st.width == 1
+                        x64_b(buf, 0xEE)
+                    else if st.width == 2
+                        x64_b(buf, 0x66)
+                        x64_b(buf, 0xEF)
+                    else
+                        x64_b(buf, 0xEF)
+                    end
+                end
+            case IrAsmStmtKind.AsmStmtLgdt
+                x64_opt_rex(buf, 0, 0, 0, st.src_reg >> 3)
+                x64_b(buf, 0x0F)
+                x64_b(buf, 0x01)
+                x64_modrm_ind(buf, 2, st.src_reg)
+            case IrAsmStmtKind.AsmStmtLidt
+                x64_opt_rex(buf, 0, 0, 0, st.src_reg >> 3)
+                x64_b(buf, 0x0F)
+                x64_b(buf, 0x01)
+                x64_modrm_ind(buf, 3, st.src_reg)
+            case IrAsmStmtKind.AsmStmtInvlpg
+                x64_opt_rex(buf, 0, 0, 0, st.src_reg >> 3)
+                x64_b(buf, 0x0F)
+                x64_b(buf, 0x01)
+                x64_modrm_ind(buf, 7, st.src_reg)
+        end
+        si += 1
+    end
+
+    has_out = false
+    oi = 0
+    while oi < len(info.ops)
+        op = info.ops[oi]
+        if (not op.is_imm) and (op.kind == AsmOpKind.AsmOpOut or op.kind == AsmOpKind.AsmOpInout)
+            has_out = true
+            break
+        end
+        oi += 1
+    end
+    if has_out
+        x64_push(buf, X64_R12)
+        oi = 0
+        while oi < len(info.ops)
+            op = info.ops[oi]
+            if (not op.is_imm) and (op.kind == AsmOpKind.AsmOpOut or op.kind == AsmOpKind.AsmOpInout)
+                x64_mov_r_rbp(buf, X64_R12, 0 - vreg_offs[op.out_addr_vreg])
+                x64_store_ind(buf, X64_R12, op.reg_id, op.ty)
+            end
+            oi += 1
+        end
+        x64_pop(buf, X64_R12)
+    end
+
+    if (mask & 16) != 0 -> x64_pop(buf, X64_R15)
+    if (mask & 8) != 0 -> x64_pop(buf, X64_R14)
+    if (mask & 4) != 0 -> x64_pop(buf, X64_R13)
+    if (mask & 2) != 0 -> x64_pop(buf, X64_R12)
+    if (mask & 1) != 0 -> x64_pop(buf, X64_RBX)
+end
+
+# ---- Symbol & Runtime Helpers ----
+
+fn x64_mov_r_mem_disp8(buf: u8[], dst: int, base: int, disp: int)
+    x64_b(buf, x64_rex(1, dst >> 3, 0, base >> 3))
+    x64_b(buf, 0x8B)
+    x64_b(buf, x64_modrm(1, dst & 7, base & 7))
+    x64_b(buf, disp)
+end
+
+fn x64_mov_mem_disp8_r(buf: u8[], base: int, disp: int, src: int)
+    x64_b(buf, x64_rex(1, src >> 3, 0, base >> 3))
+    x64_b(buf, 0x89)
+    x64_b(buf, x64_modrm(1, src & 7, base & 7))
+    x64_b(buf, disp)
+end
+
+fn x64_hash_str(s: str) -> u64
+    h: u64 = 0xCBF29CE484222325
+    n = len(s)
+    i = 0
+    while i < n
+        h = h ^ (ord(substr(s, i, 1)) as u64)
+        h = h * 0x100000001B3
+        i += 1
+    end
+    return h
+end
+
+fn x64_sysv_gpr(idx: int) -> int
+    if idx == 0 -> return X64_RDI
+    if idx == 1 -> return X64_RSI
+    if idx == 2 -> return X64_RDX
+    if idx == 3 -> return X64_RCX
+    if idx == 4 -> return X64_R8
+    return X64_R9
+end
+
+fn x64_ms_gpr(idx: int) -> int
+    if idx == 0 -> return X64_RCX
+    if idx == 1 -> return X64_RDX
+    if idx == 2 -> return X64_R8
+    return X64_R9
+end
+
+fn x64_sym_hash_grow(enc: X64Encoder, new_cap: int)
+    tbl: int[] = []
+    i = 0
+    while i < new_cap
+        push(tbl, 0)
+        i += 1
+    end
+    mask: u64 = (new_cap - 1) as u64
+    si = 0
+    while si < len(enc.syms)
+        nm = enc.syms[si].name
+        idx = (x64_hash_str(nm) & mask) as int
+        while tbl[idx] != 0
+            idx = (idx + 1) & (new_cap - 1)
+        end
+        tbl[idx] = si + 1
+        si += 1
+    end
+    enc.sym_hash_idx = tbl
+    enc.sym_hash_cap = new_cap
+end
+
+fn x64_add_sym(enc: X64Encoder, name: str, export_name: str, off: int, size: int, is_exported: bool)
+    sym_idx = len(enc.syms)
+    push(enc.syms, X64Sym(name, export_name, off, size, is_exported))
+    if enc.sym_hash_cap == 0
+        x64_sym_hash_grow(enc, 256)
+        return
+    end
+    if (len(enc.syms) * 2) > enc.sym_hash_cap
+        x64_sym_hash_grow(enc, enc.sym_hash_cap * 2)
+        return
+    end
+    mask: u64 = (enc.sym_hash_cap - 1) as u64
+    idx = (x64_hash_str(name) & mask) as int
+    while enc.sym_hash_idx[idx] != 0
+        idx = (idx + 1) & (enc.sym_hash_cap - 1)
+    end
+    enc.sym_hash_idx[idx] = sym_idx + 1
+end
+
+fn x64_find_sym(enc: X64Encoder, name: str) -> int
+    if enc.sym_hash_cap == 0 -> return -1
+    mask: u64 = (enc.sym_hash_cap - 1) as u64
+    idx = (x64_hash_str(name) & mask) as int
+    while true
+        e = enc.sym_hash_idx[idx]
+        if e == 0 -> return -1
+        if enc.syms[e - 1].name == name -> return enc.syms[e - 1].off
+        idx = (idx + 1) & (enc.sym_hash_cap - 1)
+    end
+    return -1
+end
+
+fn x64_new_rt_lbl(enc: X64Encoder) -> int
+    id = len(enc.rt_label_offs)
+    push(enc.rt_label_offs, -1)
+    return id
+end
+
+fn x64_bind_rt_lbl(enc: X64Encoder, id: int)
+    enc.rt_label_offs[id] = len(enc.text)
+end
+
+# Emit call to _fl_rt_throw (hosted ELF64 / win-x64) or _fl_rt_panic (freestanding / fallback) with a raw .rodata byte offset and length (RSP must be 16-byte aligned!)
+fn x64_emit_call_panic_raw(enc: X64Encoder, ro_off: int, msg_len: int)
+    if enc.is_win64
+        x64_lea_r_rip(enc, X64_RCX, X64_FIX_RODATA, -1 - ro_off, "")
+        x64_sub_r_imm32(enc.text, X64_RSP, 32)
+        if not enc.freestanding
+            x64_call_fix(enc, "_fl_rt_throw")
+        else
+            x64_mov_ri32(enc.text, X64_RDX, msg_len)
+            x64_call_fix(enc, "_fl_rt_panic")
+        end
+        x64_add_r_imm32(enc.text, X64_RSP, 32)
+    else if not enc.freestanding
+        x64_lea_r_rip(enc, X64_RDI, X64_FIX_RODATA, -1 - ro_off, "")
+        x64_call_fix(enc, "_fl_rt_throw")
+    else
+        x64_lea_r_rip(enc, X64_RDI, X64_FIX_RODATA, -1 - ro_off, "")
+        x64_mov_ri32(enc.text, X64_RSI, msg_len)
+        x64_call_fix(enc, "_fl_rt_panic")
+    end
+end
+
+fn x64_emit_call_panic_vreg(enc: X64Encoder, ptr_disp: int, msg_len: int)
+    if enc.is_win64
+        x64_mov_r_rbp(enc.text, X64_RCX, ptr_disp)
+        x64_mov_ri32(enc.text, X64_RDX, msg_len)
+        x64_sub_r_imm32(enc.text, X64_RSP, 32)
+        x64_call_fix(enc, "_fl_rt_panic")
+        x64_add_r_imm32(enc.text, X64_RSP, 32)
+    else
+        x64_mov_r_rbp(enc.text, X64_RDI, ptr_disp)
+        x64_mov_ri32(enc.text, X64_RSI, msg_len)
+        x64_call_fix(enc, "_fl_rt_panic")
+    end
+end
+
+# Emit call to _fl_rt_write(buf_reg, len_reg) (RSP already 16-byte aligned; win64 shadow space reserved by caller)
+fn x64_emit_rt_write_call(enc: X64Encoder, buf_reg: int, len_reg: int)
+    if enc.is_win64
+        if buf_reg == X64_RDX and len_reg == X64_RCX
+            x64_mov_rr64(enc.text, X64_R11, X64_RCX)
+            x64_mov_rr64(enc.text, X64_RCX, X64_RDX)
+            x64_mov_rr64(enc.text, X64_RDX, X64_R11)
+        else if len_reg == X64_RCX
+            x64_mov_rr64(enc.text, X64_RDX, X64_RCX)
+            if buf_reg != X64_RCX -> x64_mov_rr64(enc.text, X64_RCX, buf_reg)
+        else
+            if buf_reg != X64_RCX -> x64_mov_rr64(enc.text, X64_RCX, buf_reg)
+            if len_reg != X64_RDX -> x64_mov_rr64(enc.text, X64_RDX, len_reg)
+        end
+        x64_call_fix(enc, "_fl_rt_write")
+    else
+        if buf_reg == X64_RSI and len_reg == X64_RDI
+            x64_mov_rr64(enc.text, X64_R11, X64_RDI)
+            x64_mov_rr64(enc.text, X64_RDI, X64_RSI)
+            x64_mov_rr64(enc.text, X64_RSI, X64_R11)
+        else if len_reg == X64_RDI
+            x64_mov_rr64(enc.text, X64_RSI, X64_RDI)
+            if buf_reg != X64_RDI -> x64_mov_rr64(enc.text, X64_RDI, buf_reg)
+        else
+            if buf_reg != X64_RDI -> x64_mov_rr64(enc.text, X64_RDI, buf_reg)
+            if len_reg != X64_RSI -> x64_mov_rr64(enc.text, X64_RSI, len_reg)
+        end
+        x64_call_fix(enc, "_fl_rt_write")
+    end
+end
+
+# Helper to emit a 6-digit fractional part of rcx (0..999999) into [r10..r10+5], advance r10, strip trailing '0's.
+# Clobbers rax, rcx, rdx, r8, r9.
+fn x64_emit_frac6_digits(enc: X64Encoder)
+    l_f6_lp = x64_new_rt_lbl(enc)
+    l_f6_trim = x64_new_rt_lbl(enc)
+    l_f6_done = x64_new_rt_lbl(enc)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 46)                              # mov byte [r10], '.'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_mov_rr64(enc.text, X64_RAX, X64_RCX)         # rax = frac (0..999999)
+    x64_mov_ri32(enc.text, X64_R8, 10)
+    x64_mov_rr64(enc.text, X64_R9, X64_R10)
+    x64_add_r_imm32(enc.text, X64_R9, 5)             # r9 = r10 + 5
+    x64_mov_ri32(enc.text, X64_RCX, 6)
+    x64_bind_rt_lbl(enc, l_f6_lp)
+    x64_xor_rr32(enc.text, X64_RDX, X64_RDX)
+    x64_b(enc.text, 0x49)
+    x64_b(enc.text, 0xF7)
+    x64_b(enc.text, 0xF0)                            # div r8
+    x64_add_r_imm32(enc.text, X64_RDX, 48)
+    x64_store_ind(enc.text, X64_R9, X64_RDX, IrTypeKind.IrU8)
+    x64_sub_r_imm32(enc.text, X64_R9, 1)
+    x64_sub_r_imm32(enc.text, X64_RCX, 1)
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_f6_lp)
+    x64_add_r_imm32(enc.text, X64_R10, 6)
+    x64_bind_rt_lbl(enc, l_f6_trim)
+    x64_mov_rr64(enc.text, X64_R9, X64_R10)
+    x64_sub_r_imm32(enc.text, X64_R9, 1)
+    x64_load_ind(enc.text, X64_RAX, X64_R9, IrTypeKind.IrU8)
+    x64_b(enc.text, 0x3C)
+    x64_b(enc.text, 48)                              # cmp al, '0'
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_f6_done)
+    x64_sub_r_imm32(enc.text, X64_R10, 1)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_f6_trim, "")
+    x64_bind_rt_lbl(enc, l_f6_done)
+end
+
+# Helper to emit unsigned decimal digits of rax into [r10..], advancing r10. Uses scratch [rbp-152..-129].
+# Clobbers rax, rcx, rdx, r8, r9.
+fn x64_emit_u64_to_r10(enc: X64Encoder)
+    l_div = x64_new_rt_lbl(enc)
+    l_cpy = x64_new_rt_lbl(enc)
+    x64_lea_r_rbp(enc.text, X64_R9, -129)            # end of scratch
+    x64_mov_ri32(enc.text, X64_R8, 10)
+    x64_bind_rt_lbl(enc, l_div)
+    x64_xor_rr32(enc.text, X64_RDX, X64_RDX)
+    x64_b(enc.text, 0x49)
+    x64_b(enc.text, 0xF7)
+    x64_b(enc.text, 0xF0)                            # div r8
+    x64_add_r_imm32(enc.text, X64_RDX, 48)
+    x64_store_ind(enc.text, X64_R9, X64_RDX, IrTypeKind.IrU8)
+    x64_sub_r_imm32(enc.text, X64_R9, 1)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_div)
+    x64_add_r_imm32(enc.text, X64_R9, 1)             # first digit
+    x64_lea_r_rbp(enc.text, X64_RCX, -128)           # one past last
+    x64_bind_rt_lbl(enc, l_cpy)
+    x64_load_ind(enc.text, X64_RAX, X64_R9, IrTypeKind.IrU8)
+    x64_store_ind(enc.text, X64_R10, X64_RAX, IrTypeKind.IrU8)
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_add_r_imm32(enc.text, X64_R9, 1)
+    x64_cmp_rr64(enc.text, X64_R9, X64_RCX)
+    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_cpy)     # jb
+end
+
+fn x64_emit_show_float_rt(enc: X64Encoder)
+    # SysV: xmm0=val, rdi=add_nl
+    # Win64: xmm0=val, rdx=add_nl
+    # Preserves rbx, rdi, rsi, r12..r15 across the function (uses only caller-saved + stack locals).
+    x64_pad(enc.text, 16, 0x90)
+    f_start = len(enc.text)
+    x64_push(enc.text, X64_RBP)
+    x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+    x64_sub_r_imm32(enc.text, X64_RSP, 192)          # 16-byte aligned; [rsp..rsp+31] = win64 shadow space
+    if enc.is_win64
+        x64_mov_rbp_r(enc.text, -8, X64_RDX)
+    else
+        x64_mov_rbp_r(enc.text, -8, X64_RDI)
+    end
+    x64_movq_r_xmm(enc.text, X64_RAX, 0)
+    x64_mov_rbp_r(enc.text, -16, X64_RAX)            # bits
+    x64_lea_r_rbp(enc.text, X64_R10, -120)           # out buffer cursor
+
+    l_not_special = x64_new_rt_lbl(enc)
+    l_is_inf      = x64_new_rt_lbl(enc)
+    l_inf_pos     = x64_new_rt_lbl(enc)
+    l_fin_pos     = x64_new_rt_lbl(enc)
+    l_nonzero     = x64_new_rt_lbl(enc)
+    l_sci         = x64_new_rt_lbl(enc)
+    l_fixed       = x64_new_rt_lbl(enc)
+    l_fixed_nocar = x64_new_rt_lbl(enc)
+    l_fixed_done  = x64_new_rt_lbl(enc)
+    l_sd16_lp     = x64_new_rt_lbl(enc)
+    l_sd16_dn     = x64_new_rt_lbl(enc)
+    l_sd4_lp      = x64_new_rt_lbl(enc)
+    l_sd4_dn      = x64_new_rt_lbl(enc)
+    l_sd1_lp      = x64_new_rt_lbl(enc)
+    l_sd1_dn      = x64_new_rt_lbl(enc)
+    l_su16_lp     = x64_new_rt_lbl(enc)
+    l_su16_dn     = x64_new_rt_lbl(enc)
+    l_su4_lp      = x64_new_rt_lbl(enc)
+    l_su4_dn      = x64_new_rt_lbl(enc)
+    l_su1_lp      = x64_new_rt_lbl(enc)
+    l_su1_dn      = x64_new_rt_lbl(enc)
+    l_sci_nocar   = x64_new_rt_lbl(enc)
+    l_sci_exp     = x64_new_rt_lbl(enc)
+    l_exp_pos     = x64_new_rt_lbl(enc)
+    l_exp_dig     = x64_new_rt_lbl(enc)
+    l_emit_nl     = x64_new_rt_lbl(enc)
+    l_do_write    = x64_new_rt_lbl(enc)
+
+    # exp = (bits >> 52) & 0x7FF
+    x64_mov_rr64(enc.text, X64_RCX, X64_RAX)
+    x64_b(enc.text, 0x48)
+    x64_b(enc.text, 0xC1)
+    x64_b(enc.text, 0xE9)
+    x64_b(enc.text, 52)                              # shr rcx, 52
+    x64_b(enc.text, 0x48)
+    x64_b(enc.text, 0x81)
+    x64_b(enc.text, 0xE1)
+    x64_u32(enc.text, 0x7FF)                         # and rcx, 0x7FF
+    x64_b(enc.text, 0x48)
+    x64_b(enc.text, 0x81)
+    x64_b(enc.text, 0xF9)
+    x64_u32(enc.text, 0x7FF)                         # cmp rcx, 0x7FF
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_not_special)
+
+    # Special: NaN or Inf
+    x64_mov_rr64(enc.text, X64_RDX, X64_RAX)
+    x64_mov_ri64(enc.text, X64_RCX, 0x000FFFFFFFFFFFFF)
+    x64_alu_rr64(enc.text, 0x21, X64_RDX, X64_RCX)   # mantissa
+    x64_test_rr64(enc.text, X64_RDX, X64_RDX)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_is_inf)
+    # "nan"
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 110)                             # 'n'
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x42)
+    x64_b(enc.text, 1)
+    x64_b(enc.text, 97)                              # 'a'
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x42)
+    x64_b(enc.text, 2)
+    x64_b(enc.text, 110)                             # 'n'
+    x64_add_r_imm32(enc.text, X64_R10, 3)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_emit_nl, "")
+
+    x64_bind_rt_lbl(enc, l_is_inf)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x89, X64_FIX_RTLBL, l_inf_pos) # jns
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 45)                              # '-'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_bind_rt_lbl(enc, l_inf_pos)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 105)                             # 'i'
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x42)
+    x64_b(enc.text, 1)
+    x64_b(enc.text, 110)                             # 'n'
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x42)
+    x64_b(enc.text, 2)
+    x64_b(enc.text, 102)                             # 'f'
+    x64_add_r_imm32(enc.text, X64_R10, 3)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_emit_nl, "")
+
+    # Finite value
+    x64_bind_rt_lbl(enc, l_not_special)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x89, X64_FIX_RTLBL, l_fin_pos) # jns
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 45)                              # '-' (also handles -0.0 -> "-0"!)
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_bind_rt_lbl(enc, l_fin_pos)
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_ABS_MASK)
+    x64_alu_rr64(enc.text, 0x21, X64_RAX, X64_RCX)   # abs bits
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_nonzero)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 48)                              # '0'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_emit_nl, "")
+
+    # abs_x != 0 -> decide fixed vs scientific
+    x64_bind_rt_lbl(enc, l_nonzero)
+    x64_movq_xmm_r(enc.text, 0, X64_RAX)             # xmm0 = abs_x
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1E15)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x83, X64_FIX_RTLBL, l_sci)     # jae 1e15
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1EM4)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_sci)     # jb 1e-4
+
+    # Fixed-point formatting: ip = trunc(abs_x), frac = round((abs_x - ip) * 1e6)
+    x64_bind_rt_lbl(enc, l_fixed)
+    x64_cvttsd2si_r64(enc.text, X64_RAX, 0)          # ip
+    x64_cvtsi2sd_r64(enc.text, 1, X64_RAX)           # (double)ip
+    x64_subsd(enc.text, 0, 1)                        # rem
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1E6)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_mulsd(enc.text, 0, 1)
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_HALF)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_addsd(enc.text, 0, 1)
+    x64_cvttsd2si_r64(enc.text, X64_RCX, 0)          # frac_scaled
+    x64_mov_ri32(enc.text, X64_RDX, 1000000)
+    x64_cmp_rr64(enc.text, X64_RCX, X64_RDX)
+    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_fixed_nocar)
+    x64_xor_rr32(enc.text, X64_RCX, X64_RCX)
+    x64_add_r_imm32(enc.text, X64_RAX, 1)
+    x64_bind_rt_lbl(enc, l_fixed_nocar)
+    x64_mov_rbp_r(enc.text, -56, X64_RCX)            # save frac_scaled
+    x64_emit_u64_to_r10(enc)
+    x64_mov_r_rbp(enc.text, X64_RCX, -56)
+    x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_fixed_done)
+    x64_emit_frac6_digits(enc)
+    x64_bind_rt_lbl(enc, l_fixed_done)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_emit_nl, "")
+
+    # Scientific formatting
+    x64_bind_rt_lbl(enc, l_sci)
+    x64_xor_rr32(enc.text, X64_R11, X64_R11)         # r11 = exp10
+    # Scale down: 1e16, 1e4, 10.0
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1E16)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_bind_rt_lbl(enc, l_sd16_lp)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_sd16_dn)
+    x64_divsd(enc.text, 0, 1)
+    x64_add_r_imm32(enc.text, X64_R11, 16)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_sd16_lp, "")
+    x64_bind_rt_lbl(enc, l_sd16_dn)
+
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1E4)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_bind_rt_lbl(enc, l_sd4_lp)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_sd4_dn)
+    x64_divsd(enc.text, 0, 1)
+    x64_add_r_imm32(enc.text, X64_R11, 4)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_sd4_lp, "")
+    x64_bind_rt_lbl(enc, l_sd4_dn)
+
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_TEN)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_bind_rt_lbl(enc, l_sd1_lp)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_sd1_dn)
+    x64_divsd(enc.text, 0, 1)
+    x64_add_r_imm32(enc.text, X64_R11, 1)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_sd1_lp, "")
+    x64_bind_rt_lbl(enc, l_sd1_dn)
+
+    # Scale up: 1e-16, 1e-4, 1.0
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1EM16)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1E16)
+    x64_movq_xmm_r(enc.text, 2, X64_RCX)
+    x64_bind_rt_lbl(enc, l_su16_lp)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x83, X64_FIX_RTLBL, l_su16_dn)
+    x64_mulsd(enc.text, 0, 2)
+    x64_sub_r_imm32(enc.text, X64_R11, 16)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_su16_lp, "")
+    x64_bind_rt_lbl(enc, l_su16_dn)
+
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1EM4)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1E4)
+    x64_movq_xmm_r(enc.text, 2, X64_RCX)
+    x64_bind_rt_lbl(enc, l_su4_lp)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x83, X64_FIX_RTLBL, l_su4_dn)
+    x64_mulsd(enc.text, 0, 2)
+    x64_sub_r_imm32(enc.text, X64_R11, 4)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_su4_lp, "")
+    x64_bind_rt_lbl(enc, l_su4_dn)
+
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_ONE)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_TEN)
+    x64_movq_xmm_r(enc.text, 2, X64_RCX)
+    x64_bind_rt_lbl(enc, l_su1_lp)
+    x64_ucomisd(enc.text, 0, 1)
+    x64_jcc_fix(enc, 0x83, X64_FIX_RTLBL, l_su1_dn)
+    x64_mulsd(enc.text, 0, 2)
+    x64_sub_r_imm32(enc.text, X64_R11, 1)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_su1_lp, "")
+    x64_bind_rt_lbl(enc, l_su1_dn)
+
+    # Round normalized 1.0 <= xmm0 < 10.0 to 6 fractional digits
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_1E6)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_mulsd(enc.text, 0, 1)
+    x64_mov_ri64(enc.text, X64_RCX, X64_F64_HALF)
+    x64_movq_xmm_r(enc.text, 1, X64_RCX)
+    x64_addsd(enc.text, 0, 1)
+    x64_cvttsd2si_r64(enc.text, X64_RAX, 0)
+    x64_mov_ri32(enc.text, X64_RDX, 10000000)
+    x64_cmp_rr64(enc.text, X64_RAX, X64_RDX)
+    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_sci_nocar)
+    x64_mov_ri32(enc.text, X64_RAX, 1000000)
+    x64_add_r_imm32(enc.text, X64_R11, 1)
+    x64_bind_rt_lbl(enc, l_sci_nocar)
+    x64_mov_rbp_r(enc.text, -40, X64_R11)            # save exp10
+    x64_xor_rr32(enc.text, X64_RDX, X64_RDX)
+    x64_mov_ri32(enc.text, X64_RCX, 1000000)
+    x64_b(enc.text, 0x48)
+    x64_b(enc.text, 0xF7)
+    x64_b(enc.text, 0xF1)                            # div rcx -> rax=lead, rdx=frac
+    x64_add_r_imm32(enc.text, X64_RAX, 48)
+    x64_store_ind(enc.text, X64_R10, X64_RAX, IrTypeKind.IrU8)
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_test_rr64(enc.text, X64_RDX, X64_RDX)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_sci_exp)
+    x64_mov_rr64(enc.text, X64_RCX, X64_RDX)
+    x64_emit_frac6_digits(enc)
+    x64_bind_rt_lbl(enc, l_sci_exp)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 101)                             # 'e'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_mov_r_rbp(enc.text, X64_RAX, -40)            # exp10
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x89, X64_FIX_RTLBL, l_exp_pos)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 45)                              # '-'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_b(enc.text, 0x48)
+    x64_b(enc.text, 0xF7)
+    x64_b(enc.text, 0xD8)                            # neg rax
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_exp_dig, "")
+    x64_bind_rt_lbl(enc, l_exp_pos)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 43)                              # '+'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_bind_rt_lbl(enc, l_exp_dig)
+    l_exp_two = x64_new_rt_lbl(enc)
+    x64_mov_ri32(enc.text, X64_RCX, 10)
+    x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+    x64_jcc_fix(enc, 0x83, X64_FIX_RTLBL, l_exp_two) # jae 10
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 48)                              # leading '0'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_bind_rt_lbl(enc, l_exp_two)
+    x64_emit_u64_to_r10(enc)
+
+    # Optional newline and single write call
+    x64_bind_rt_lbl(enc, l_emit_nl)
+    x64_mov_r_rbp(enc.text, X64_RAX, -8)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_do_write)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 10)                              # '\n'
+    x64_add_r_imm32(enc.text, X64_R10, 1)
+    x64_bind_rt_lbl(enc, l_do_write)
+    x64_lea_r_rbp(enc.text, X64_R8, -120)            # buf
+    x64_mov_rr64(enc.text, X64_R9, X64_R10)
+    x64_alu_rr64(enc.text, 0x29, X64_R9, X64_R8)     # len = r10 - buf
+    x64_emit_rt_write_call(enc, X64_R8, X64_R9)
+    x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+    x64_pop(enc.text, X64_RBP)
+    x64_ret(enc.text)
+    x64_add_sym(enc, "_fl_rt_show_float", "", f_start, len(enc.text) - f_start, true)
+end
+
+fn x64_emit_hosted_runtime(enc: X64Encoder, entry_name: str, entry_is_void: bool, argc_gid: int, argv_gid: int, envp_gid: int)
+    # ---- _start ----
+    x64_pad(enc.text, 16, 0x90)
+    s_start = len(enc.text)
+    if not enc.is_win64 and argc_gid >= 0 and argv_gid >= 0 and envp_gid >= 0
+        x64_mov_rr64(enc.text, X64_R12, X64_RSP)       # save initial Linux stack pointer
+    end
+    x64_alu_rr64(enc.text, 0x31, X64_RBP, X64_RBP)   # xor rbp, rbp
+    x64_and_r_imm8(enc.text, X64_RSP, -16)           # and rsp, -16
+    if enc.is_win64
+        x64_sub_r_imm32(enc.text, X64_RSP, 32)       # MS x64 shadow space
+        x64_call_fix(enc, entry_name)
+        if entry_is_void
+            x64_xor_rr32(enc.text, X64_RCX, X64_RCX)
+        else
+            x64_mov_rr64(enc.text, X64_RCX, X64_RAX)
+        end
+        x64_call_iat(enc, X64_IAT_EXIT_PROCESS)
+        x64_b(enc.text, 0xF4)                        # hlt
+    else
+        if argc_gid >= 0 and argv_gid >= 0 and envp_gid >= 0
+            # _fl_rt_argc = [r12]
+            x64_load_ind(enc.text, X64_RAX, X64_R12, IrTypeKind.IrI64)
+            x64_lea_r_rip(enc, X64_RCX, X64_FIX_GLOBAL, argc_gid, "")
+            x64_store_ind(enc.text, X64_RCX, X64_RAX, IrTypeKind.IrI64)
+            # _fl_rt_argv = r12 + 8
+            x64_b(enc.text, 0x49)
+            x64_b(enc.text, 0x8D)
+            x64_b(enc.text, 0x44)
+            x64_b(enc.text, 0x24)
+            x64_b(enc.text, 8)
+            x64_lea_r_rip(enc, X64_RCX, X64_FIX_GLOBAL, argv_gid, "")
+            x64_store_ind(enc.text, X64_RCX, X64_RAX, IrTypeKind.IrI64)
+            # _fl_rt_envp = r12 + argc*8 + 16
+            x64_load_ind(enc.text, X64_RAX, X64_R12, IrTypeKind.IrI64)
+            x64_b(enc.text, 0x49)
+            x64_b(enc.text, 0x8D)
+            x64_b(enc.text, 0x44)
+            x64_b(enc.text, 0xC4)
+            x64_b(enc.text, 16)
+            x64_lea_r_rip(enc, X64_RCX, X64_FIX_GLOBAL, envp_gid, "")
+            x64_store_ind(enc.text, X64_RCX, X64_RAX, IrTypeKind.IrI64)
+        end
+        x64_call_fix(enc, entry_name)
+        if entry_is_void
+            x64_xor_rr32(enc.text, X64_RDI, X64_RDI)
+        else
+            x64_mov_rr64(enc.text, X64_RDI, X64_RAX)
+        end
+        x64_mov_ri32(enc.text, X64_RAX, 60)          # SYS_exit = 60
+        x64_syscall(enc.text)
+        x64_b(enc.text, 0xF4)                        # hlt
+    end
+    x64_add_sym(enc, "_start", "", s_start, len(enc.text) - s_start, true)
+
+    if enc.is_win64
+        # _fl_rt_write_handle(rcx=std_handle_id, rdx=buf, r8=len)
+        x64_pad(enc.text, 16, 0x90)
+        wh_start = len(enc.text)
+        l_wh_skip = x64_new_rt_lbl(enc)
+        x64_push(enc.text, X64_RBP)
+        x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+        x64_sub_r_imm32(enc.text, X64_RSP, 64)       # [rsp..rsp+31]=shadow, [rsp+32]=lpOverlapped, locals -8..-24
+        x64_mov_rbp_r(enc.text, -8, X64_RDX)         # buf
+        x64_mov_rbp_r(enc.text, -16, X64_R8)         # len
+        x64_call_iat(enc, X64_IAT_GET_STD_HANDLE)    # rax = HANDLE
+        x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+        x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_wh_skip)
+        x64_mov_ri64(enc.text, X64_RCX, 0xFFFFFFFFFFFFFFFF)
+        x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)     # INVALID_HANDLE_VALUE
+        x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_wh_skip)
+        x64_mov_rr64(enc.text, X64_RCX, X64_RAX)     # arg1: hFile
+        x64_mov_r_rbp(enc.text, X64_RDX, -8)         # arg2: lpBuffer
+        x64_mov_r_rbp(enc.text, X64_R8, -16)         # arg3: nNumberOfBytesToWrite
+        x64_lea_r_rbp(enc.text, X64_R9, -24)         # arg4: lpNumberOfBytesWritten
+        x64_xor_rr32(enc.text, X64_RAX, X64_RAX)
+        x64_b(enc.text, 0x48)
+        x64_b(enc.text, 0x89)
+        x64_b(enc.text, 0x44)
+        x64_b(enc.text, 0x24)
+        x64_b(enc.text, 32)                          # arg5: mov [rsp + 32], rax (lpOverlapped = NULL)
+        x64_call_iat(enc, X64_IAT_WRITE_FILE)
+        x64_bind_rt_lbl(enc, l_wh_skip)
+        x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+        x64_pop(enc.text, X64_RBP)
+        x64_ret(enc.text)
+        x64_add_sym(enc, "_fl_rt_write_handle", "", wh_start, len(enc.text) - wh_start, true)
+
+        # _fl_rt_write(rcx=buf, rdx=len) -> stdout (-11)
+        x64_pad(enc.text, 16, 0x90)
+        wr_start = len(enc.text)
+        x64_push(enc.text, X64_RBP)
+        x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+        x64_sub_r_imm32(enc.text, X64_RSP, 32)
+        x64_mov_rr64(enc.text, X64_R8, X64_RDX)      # r8 = len
+        x64_mov_rr64(enc.text, X64_RDX, X64_RCX)     # rdx = buf
+        x64_mov_ri64(enc.text, X64_RCX, 0xFFFFFFFFFFFFFFF5) # STD_OUTPUT_HANDLE = -11
+        x64_call_fix(enc, "_fl_rt_write_handle")
+        x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+        x64_pop(enc.text, X64_RBP)
+        x64_ret(enc.text)
+        x64_add_sym(enc, "_fl_rt_write", "", wr_start, len(enc.text) - wr_start, true)
+
+        # _fl_rt_panic(rcx=msg_ptr, rdx=msg_len) -> stderr (-12) "Error: <msg>\n", ExitProcess(1)
+        x64_pad(enc.text, 16, 0x90)
+        pn_start = len(enc.text)
+        l_pn_skip = x64_new_rt_lbl(enc)
+        x64_push(enc.text, X64_RBP)
+        x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+        x64_sub_r_imm32(enc.text, X64_RSP, 64)
+        x64_mov_rbp_r(enc.text, -8, X64_RCX)
+        x64_mov_rbp_r(enc.text, -16, X64_RDX)
+        # "Error: "
+        x64_mov_ri64(enc.text, X64_RCX, 0xFFFFFFFFFFFFFFF4) # STD_ERROR_HANDLE = -12
+        x64_lea_r_rip(enc, X64_RDX, X64_FIX_RODATA, -1 - enc.panic_prefix_off, "")
+        x64_mov_ri32(enc.text, X64_R8, 7)
+        x64_call_fix(enc, "_fl_rt_write_handle")
+        # msg
+        x64_mov_r_rbp(enc.text, X64_RDX, -8)
+        x64_mov_r_rbp(enc.text, X64_R8, -16)
+        x64_test_rr64(enc.text, X64_RDX, X64_RDX)
+        x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_pn_skip)
+        x64_test_rr64(enc.text, X64_R8, X64_R8)
+        x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_pn_skip)
+        x64_mov_ri64(enc.text, X64_RCX, 0xFFFFFFFFFFFFFFF4)
+        x64_call_fix(enc, "_fl_rt_write_handle")
+        x64_bind_rt_lbl(enc, l_pn_skip)
+        # "\n"
+        x64_mov_ri64(enc.text, X64_RCX, 0xFFFFFFFFFFFFFFF4)
+        x64_lea_r_rip(enc, X64_RDX, X64_FIX_RODATA, -1 - enc.panic_nl_off, "")
+        x64_mov_ri32(enc.text, X64_R8, 1)
+        x64_call_fix(enc, "_fl_rt_write_handle")
+        # ExitProcess(1)
+        x64_mov_ri32(enc.text, X64_RCX, 1)
+        x64_call_iat(enc, X64_IAT_EXIT_PROCESS)
+        x64_b(enc.text, 0xF4)
+        x64_add_sym(enc, "_fl_rt_panic", "", pn_start, len(enc.text) - pn_start, true)
+
+        # Direct MS-x64 tail-jump thunks to KERNEL32.dll IAT slots (preserves shadow space & stack args)
+        x64_pad(enc.text, 16, 0x90)
+        wl_start = len(enc.text)
+        x64_jmp_iat(enc, X64_IAT_LOAD_LIBRARY_A)
+        x64_add_sym(enc, "__fl_win_load_lib", "", wl_start, len(enc.text) - wl_start, true)
+
+        x64_pad(enc.text, 16, 0x90)
+        wg_start = len(enc.text)
+        x64_jmp_iat(enc, X64_IAT_GET_PROC_ADDRESS)
+        x64_add_sym(enc, "__fl_win_get_proc", "", wg_start, len(enc.text) - wg_start, true)
+
+        x64_pad(enc.text, 16, 0x90)
+        wva_start = len(enc.text)
+        x64_jmp_iat(enc, X64_IAT_VIRTUAL_ALLOC)
+        x64_add_sym(enc, "__fl_win_valloc", "", wva_start, len(enc.text) - wva_start, true)
+
+        x64_pad(enc.text, 16, 0x90)
+        wvf_start = len(enc.text)
+        x64_jmp_iat(enc, X64_IAT_VIRTUAL_FREE)
+        x64_add_sym(enc, "__fl_win_vfree", "", wvf_start, len(enc.text) - wvf_start, true)
+
+        x64_pad(enc.text, 16, 0x90)
+        wsh_start = len(enc.text)
+        x64_jmp_iat(enc, X64_IAT_GET_STD_HANDLE)
+        x64_add_sym(enc, "__fl_win_get_std_handle", "", wsh_start, len(enc.text) - wsh_start, true)
+
+        x64_pad(enc.text, 16, 0x90)
+        wwf_start = len(enc.text)
+        x64_jmp_iat(enc, X64_IAT_WRITE_FILE)
+        x64_add_sym(enc, "__fl_win_write_file", "", wwf_start, len(enc.text) - wwf_start, true)
+
+        x64_pad(enc.text, 16, 0x90)
+        wex_start = len(enc.text)
+        x64_jmp_iat(enc, X64_IAT_EXIT_PROCESS)
+        x64_add_sym(enc, "__fl_win_exit", "", wex_start, len(enc.text) - wex_start, true)
+    else
+        # _fl_rt_write(rdi=buf, rsi=len)
+        x64_pad(enc.text, 16, 0x90)
+        wr_start = len(enc.text)
+        x64_mov_rr64(enc.text, X64_RDX, X64_RSI)     # rdx = len
+        x64_mov_rr64(enc.text, X64_RSI, X64_RDI)     # rsi = buf
+        x64_mov_ri32(enc.text, X64_RDI, 1)           # fd = stdout
+        x64_mov_ri32(enc.text, X64_RAX, 1)           # SYS_write = 1
+        x64_syscall(enc.text)
+        x64_ret(enc.text)
+        x64_add_sym(enc, "_fl_rt_write", "", wr_start, len(enc.text) - wr_start, true)
+
+        # _fl_rt_panic(rdi=msg_ptr, rsi=msg_len) -> stderr (fd=2) "Error: <msg>\n", sys_exit(1)
+        x64_pad(enc.text, 16, 0x90)
+        pn_start = len(enc.text)
+        l_pn_skip = x64_new_rt_lbl(enc)
+        x64_mov_rr64(enc.text, X64_R8, X64_RDI)      # save msg_ptr
+        x64_mov_rr64(enc.text, X64_R9, X64_RSI)      # save msg_len
+        # write(2, "Error: ", 7)
+        x64_mov_ri32(enc.text, X64_RDI, 2)
+        x64_lea_r_rip(enc, X64_RSI, X64_FIX_RODATA, -1 - enc.panic_prefix_off, "")
+        x64_mov_ri32(enc.text, X64_RDX, 7)
+        x64_mov_ri32(enc.text, X64_RAX, 1)
+        x64_syscall(enc.text)
+        # write(2, msg_ptr, msg_len)
+        x64_test_rr64(enc.text, X64_R8, X64_R8)
+        x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_pn_skip)
+        x64_test_rr64(enc.text, X64_R9, X64_R9)
+        x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_pn_skip)
+        x64_mov_ri32(enc.text, X64_RDI, 2)
+        x64_mov_rr64(enc.text, X64_RSI, X64_R8)
+        x64_mov_rr64(enc.text, X64_RDX, X64_R9)
+        x64_mov_ri32(enc.text, X64_RAX, 1)
+        x64_syscall(enc.text)
+        x64_bind_rt_lbl(enc, l_pn_skip)
+        # write(2, "\n", 1)
+        x64_mov_ri32(enc.text, X64_RDI, 2)
+        x64_lea_r_rip(enc, X64_RSI, X64_FIX_RODATA, -1 - enc.panic_nl_off, "")
+        x64_mov_ri32(enc.text, X64_RDX, 1)
+        x64_mov_ri32(enc.text, X64_RAX, 1)
+        x64_syscall(enc.text)
+        # sys_exit(1)
+        x64_mov_ri32(enc.text, X64_RDI, 1)
+        x64_mov_ri32(enc.text, X64_RAX, 60)
+        x64_syscall(enc.text)
+        x64_b(enc.text, 0xF4)
+        x64_add_sym(enc, "_fl_rt_panic", "", pn_start, len(enc.text) - pn_start, true)
+    end
+
+    # ---- Shared show helpers (dispatch through _fl_rt_write for both Linux & Win64) ----
+
+    # _fl_rt_show_nl()
+    x64_pad(enc.text, 16, 0x90)
+    nl_start = len(enc.text)
+    x64_push(enc.text, X64_RBP)
+    x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+    x64_sub_r_imm32(enc.text, X64_RSP, 48)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x45)
+    x64_b(enc.text, 0xF8)
+    x64_b(enc.text, 10)                              # mov byte [rbp-8], '\n'
+    x64_lea_r_rbp(enc.text, X64_R8, -8)
+    x64_mov_ri32(enc.text, X64_R9, 1)
+    x64_emit_rt_write_call(enc, X64_R8, X64_R9)
+    x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+    x64_pop(enc.text, X64_RBP)
+    x64_ret(enc.text)
+    x64_add_sym(enc, "_fl_rt_show_nl", "", nl_start, len(enc.text) - nl_start, true)
+
+    # _fl_rt_show_str(arg0=cstr_ptr, arg1=add_nl)
+    x64_pad(enc.text, 16, 0x90)
+    ss_start = len(enc.text)
+    l_str_lp = x64_new_rt_lbl(enc)
+    l_str_len_done = x64_new_rt_lbl(enc)
+    l_str_maybe_nl = x64_new_rt_lbl(enc)
+    l_str_done = x64_new_rt_lbl(enc)
+    x64_push(enc.text, X64_RBP)
+    x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+    x64_sub_r_imm32(enc.text, X64_RSP, 48)
+    if enc.is_win64
+        x64_mov_rbp_r(enc.text, -8, X64_RCX)
+        x64_mov_rbp_r(enc.text, -16, X64_RDX)
+    else
+        x64_mov_rbp_r(enc.text, -8, X64_RDI)
+        x64_mov_rbp_r(enc.text, -16, X64_RSI)
+    end
+    x64_mov_r_rbp(enc.text, X64_R8, -8)              # ptr
+    x64_test_rr64(enc.text, X64_R8, X64_R8)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_str_maybe_nl)
+    x64_mov_rr64(enc.text, X64_RCX, X64_R8)
+    x64_bind_rt_lbl(enc, l_str_lp)
+    x64_load_ind(enc.text, X64_RAX, X64_RCX, IrTypeKind.IrU8)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_str_len_done)
+    x64_add_r_imm32(enc.text, X64_RCX, 1)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_str_lp, "")
+    x64_bind_rt_lbl(enc, l_str_len_done)
+    x64_alu_rr64(enc.text, 0x29, X64_RCX, X64_R8)    # len
+    x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_str_maybe_nl)
+    x64_emit_rt_write_call(enc, X64_R8, X64_RCX)
+    x64_bind_rt_lbl(enc, l_str_maybe_nl)
+    x64_mov_r_rbp(enc.text, X64_RAX, -16)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_str_done)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x45)
+    x64_b(enc.text, 0xFF)
+    x64_b(enc.text, 10)                              # mov byte [rbp-1], '\n'
+    x64_lea_r_rbp(enc.text, X64_R8, -1)
+    x64_mov_ri32(enc.text, X64_R9, 1)
+    x64_emit_rt_write_call(enc, X64_R8, X64_R9)
+    x64_bind_rt_lbl(enc, l_str_done)
+    x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+    x64_pop(enc.text, X64_RBP)
+    x64_ret(enc.text)
+    x64_add_sym(enc, "_fl_rt_show_str", "", ss_start, len(enc.text) - ss_start, true)
+
+    # _fl_rt_show_int(arg0=val, arg1=flags): bit0=add_nl, bit1=is_unsigned
+    x64_pad(enc.text, 16, 0x90)
+    si_start = len(enc.text)
+    l_int_uns = x64_new_rt_lbl(enc)
+    l_int_dig = x64_new_rt_lbl(enc)
+    l_int_lp  = x64_new_rt_lbl(enc)
+    l_int_em  = x64_new_rt_lbl(enc)
+    x64_push(enc.text, X64_RBP)
+    x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+    x64_sub_r_imm32(enc.text, X64_RSP, 64)
+    if enc.is_win64
+        x64_mov_rr64(enc.text, X64_R8, X64_RDX)      # flags
+        x64_mov_rr64(enc.text, X64_RAX, X64_RCX)     # val
+    else
+        x64_mov_rr64(enc.text, X64_R8, X64_RSI)      # flags
+        x64_mov_rr64(enc.text, X64_RAX, X64_RDI)     # val
+    end
+    x64_xor_rr32(enc.text, X64_R9, X64_R9)           # neg_flag = 0
+    x64_test_r_imm32(enc.text, X64_R8, 2)            # is_unsigned?
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_int_uns)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x89, X64_FIX_RTLBL, l_int_uns)
+    x64_mov_ri32(enc.text, X64_R9, 1)
+    x64_b(enc.text, 0x48)
+    x64_b(enc.text, 0xF7)
+    x64_b(enc.text, 0xD8)                            # neg rax
+    x64_bind_rt_lbl(enc, l_int_uns)
+    x64_lea_r_rbp(enc.text, X64_R10, -1)
+    x64_test_r_imm32(enc.text, X64_R8, 1)            # add_nl?
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_int_dig)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 10)                              # mov byte [r10], '\n'
+    x64_sub_r_imm32(enc.text, X64_R10, 1)
+    x64_bind_rt_lbl(enc, l_int_dig)
+    x64_mov_ri32(enc.text, X64_RCX, 10)
+    x64_bind_rt_lbl(enc, l_int_lp)
+    x64_xor_rr32(enc.text, X64_RDX, X64_RDX)
+    x64_b(enc.text, 0x48)
+    x64_b(enc.text, 0xF7)
+    x64_b(enc.text, 0xF1)                            # div rcx
+    x64_add_r_imm32(enc.text, X64_RDX, 48)
+    x64_store_ind(enc.text, X64_R10, X64_RDX, IrTypeKind.IrU8)
+    x64_sub_r_imm32(enc.text, X64_R10, 1)
+    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_int_lp)
+    x64_test_rr64(enc.text, X64_R9, X64_R9)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_int_em)
+    x64_b(enc.text, 0x41)
+    x64_b(enc.text, 0xC6)
+    x64_b(enc.text, 0x02)
+    x64_b(enc.text, 45)                              # '-'
+    x64_sub_r_imm32(enc.text, X64_R10, 1)
+    x64_bind_rt_lbl(enc, l_int_em)
+    x64_add_r_imm32(enc.text, X64_R10, 1)            # start ptr
+    x64_mov_rr64(enc.text, X64_R9, X64_RBP)
+    x64_alu_rr64(enc.text, 0x29, X64_R9, X64_R10)    # len
+    x64_emit_rt_write_call(enc, X64_R10, X64_R9)
+    x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+    x64_pop(enc.text, X64_RBP)
+    x64_ret(enc.text)
+    x64_add_sym(enc, "_fl_rt_show_int", "", si_start, len(enc.text) - si_start, true)
+
+    # _fl_rt_show_bool(arg0=val, arg1=add_nl)
+    x64_pad(enc.text, 16, 0x90)
+    sb_start = len(enc.text)
+    l_bl_false = x64_new_rt_lbl(enc)
+    l_bl_chk   = x64_new_rt_lbl(enc)
+    l_bl_emit  = x64_new_rt_lbl(enc)
+    x64_push(enc.text, X64_RBP)
+    x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+    x64_sub_r_imm32(enc.text, X64_RSP, 48)
+    if enc.is_win64
+        x64_mov_rr64(enc.text, X64_R8, X64_RCX)
+        x64_mov_rr64(enc.text, X64_R9, X64_RDX)
+    else
+        x64_mov_rr64(enc.text, X64_R8, X64_RDI)
+        x64_mov_rr64(enc.text, X64_R9, X64_RSI)
+    end
+    x64_test_rr64(enc.text, X64_R8, X64_R8)
+    x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_bl_false)
+    x64_mov_ri64(enc.text, X64_RAX, 0x0A65757274)    # "true\n"
+    x64_mov_rbp_r(enc.text, -8, X64_RAX)
+    x64_mov_ri32(enc.text, X64_RDX, 5)
+    x64_jmp_fix(enc, X64_FIX_RTLBL, l_bl_chk, "")
+    x64_bind_rt_lbl(enc, l_bl_false)
+    x64_mov_ri64(enc.text, X64_RAX, 0x0A65736C6166)  # "false\n"
+    x64_mov_rbp_r(enc.text, -8, X64_RAX)
+    x64_mov_ri32(enc.text, X64_RDX, 6)
+    x64_bind_rt_lbl(enc, l_bl_chk)
+    x64_test_rr64(enc.text, X64_R9, X64_R9)
+    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_bl_emit)
+    x64_sub_r_imm32(enc.text, X64_RDX, 1)
+    x64_bind_rt_lbl(enc, l_bl_emit)
+    x64_lea_r_rbp(enc.text, X64_R8, -8)
+    x64_emit_rt_write_call(enc, X64_R8, X64_RDX)
+    x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+    x64_pop(enc.text, X64_RBP)
+    x64_ret(enc.text)
+    x64_add_sym(enc, "_fl_rt_show_bool", "", sb_start, len(enc.text) - sb_start, true)
+
+    # _fl_rt_show_float(xmm0=val, rdi/rdx=add_nl)
+    x64_emit_show_float_rt(enc)
+end
+
+# ---- Shared ABI Call Marshalling Helper (SysV & MS x64) ----
+
+fn x64_emit_call_seq(enc: X64Encoder, call_abi: AbiKind, is_indirect: bool, callee_name: str, callee_disp: int, args: int[], arg_tys: IrTypeKind[], vreg_offs: int[], dst_vreg: int, ret_ty: IrTypeKind)
+    nargs = len(args)
+    is_ms = (call_abi == AbiKind.AbiMs)
+
+    if is_ms
+        # Microsoft x64 / UEFI ABI: positional slots 0..3 -> rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3
+        # Mandatory 32-byte shadow space; stack args 4.. pushed right-to-left above shadow space.
+        extra = 0
+        pad = 0
+        if nargs > 4
+            extra = nargs - 4
+            if (extra % 2) == 1
+                pad = 8
+                x64_sub_r_imm32(enc.text, X64_RSP, 8)
+            end
+            k = nargs - 1
+            while k >= 4
+                av = args[k]
+                x64_mov_r_rbp(enc.text, X64_RAX, 0 - vreg_offs[av])
+                x64_push(enc.text, X64_RAX)
+                k -= 1
+            end
+        end
+        x64_sub_r_imm32(enc.text, X64_RSP, 32) # shadow space
+        reg_n = nargs
+        if reg_n > 4 -> reg_n = 4
+        k = 0
+        while k < reg_n
+            av = args[k]
+            aty = IrTypeKind.IrI64
+            if k < len(arg_tys) -> aty = arg_tys[k]
+            if aty == IrTypeKind.IrF64
+                x64_movsd_xmm_rbp(enc.text, k, 0 - vreg_offs[av])
+            else
+                x64_mov_r_rbp(enc.text, x64_ms_gpr(k), 0 - vreg_offs[av])
+            end
+            k += 1
+        end
+        if is_indirect
+            x64_mov_r_rbp(enc.text, X64_R11, callee_disp)
+            x64_call_reg(enc.text, X64_R11)
+        else
+            x64_call_fix(enc, callee_name)
+        end
+        x64_add_r_imm32(enc.text, X64_RSP, 32 + extra * 8 + pad)
+    else
+        # System V AMD64 ABI: separate GPR (rdi,rsi,rdx,rcx,r8,r9) and XMM (xmm0..xmm7) counters
+        stack_args: int[] = []
+        gi = 0
+        xi = 0
+        k = 0
+        while k < nargs
+            aty = IrTypeKind.IrI64
+            if k < len(arg_tys) -> aty = arg_tys[k]
+            if aty == IrTypeKind.IrF64
+                if xi < 8
+                    xi += 1
+                else
+                    push(stack_args, args[k])
+                end
+            else
+                if gi < 6
+                    gi += 1
+                else
+                    push(stack_args, args[k])
+                end
+            end
+            k += 1
+        end
+        extra = len(stack_args)
+        pad = 0
+        if extra > 0
+            if (extra % 2) == 1
+                pad = 8
+                x64_sub_r_imm32(enc.text, X64_RSP, 8)
+            end
+            sk = extra - 1
+            while sk >= 0
+                av = stack_args[sk]
+                x64_mov_r_rbp(enc.text, X64_RAX, 0 - vreg_offs[av])
+                x64_push(enc.text, X64_RAX)
+                sk -= 1
+            end
+        end
+        gi = 0
+        xi = 0
+        k = 0
+        while k < nargs
+            av = args[k]
+            aty = IrTypeKind.IrI64
+            if k < len(arg_tys) -> aty = arg_tys[k]
+            if aty == IrTypeKind.IrF64
+                if xi < 8
+                    x64_movsd_xmm_rbp(enc.text, xi, 0 - vreg_offs[av])
+                    xi += 1
+                end
+            else
+                if gi < 6
+                    x64_mov_r_rbp(enc.text, x64_sysv_gpr(gi), 0 - vreg_offs[av])
+                    gi += 1
+                end
+            end
+            k += 1
+        end
+        if is_indirect
+            x64_mov_r_rbp(enc.text, X64_R11, callee_disp)
+            x64_call_reg(enc.text, X64_R11)
+        else
+            x64_call_fix(enc, callee_name)
+        end
+        if extra > 0
+            x64_add_r_imm32(enc.text, X64_RSP, extra * 8 + pad)
+        end
+    end
+
+    if dst_vreg >= 0
+        if ret_ty == IrTypeKind.IrF64
+            x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[dst_vreg], 0)
+        else
+            x64_normalize_rax(enc.text, ret_ty)
+            x64_mov_rbp_r(enc.text, 0 - vreg_offs[dst_vreg], X64_RAX)
+        end
+    end
+end
+
+# ---- Function Codegen (Stack-Frame Allocator) ----
+
+fn x64_emit_epilogue(enc: X64Encoder, is_ms: bool)
+    if is_ms
+        # lea rsp, [rbp - 56] -> restore r15, r14, r13, r12, rsi, rdi, rbx, rbp
+        x64_lea_r_rbp(enc.text, X64_RSP, -56)
+        x64_pop(enc.text, X64_R15)
+        x64_pop(enc.text, X64_R14)
+        x64_pop(enc.text, X64_R13)
+        x64_pop(enc.text, X64_R12)
+        x64_pop(enc.text, X64_RSI)
+        x64_pop(enc.text, X64_RDI)
+        x64_pop(enc.text, X64_RBX)
+        x64_pop(enc.text, X64_RBP)
+        x64_ret(enc.text)
+    else
+        x64_mov_rr64(enc.text, X64_RSP, X64_RBP)
+        x64_pop(enc.text, X64_RBP)
+        x64_ret(enc.text)
+    end
+end
+
+fn x64_emit_func(enc: X64Encoder, fn_ir: IrFunc, freestanding: bool, asm_ext: IrAsmExtInfo[])
+    align_v = 16
+    if fn_ir.align_val > 16 -> align_v = fn_ir.align_val
+    x64_pad(enc.text, align_v, 0x90)
+    fn_start = len(enc.text)
+
+    if fn_ir.is_extern
+        if freestanding
+            x64_ud2(enc.text)
+        end
+        x64_add_sym(enc, fn_ir.name, fn_ir.export_name, fn_start, len(enc.text) - fn_start, false)
+        return
+    end
+
+    is_ms = (fn_ir.abi == AbiKind.AbiMs)
+
+    # Allocate stack frame slots (if is_ms, reserve [rbp-8..-56] for saved callee-saved regs)
+    slot_offs: int[] = []
+    vreg_offs: int[] = []
+    cur = 0
+    if is_ms -> cur = 56
+    si = 0
+    while si < len(fn_ir.slots)
+        sl = fn_ir.slots[si]
+        sz = sl.size
+        if sl.ty != IrTypeKind.IrAgg and sz < 8 -> sz = 8
+        al = sl.align
+        if al < 8 -> al = 8
+        cur = ir_align_up(cur + sz, al)
+        push(slot_offs, cur)
+        si += 1
+    end
+    vi = 0
+    while vi < fn_ir.vreg_count
+        cur = ir_align_up(cur + 8, 8)
+        push(vreg_offs, cur)
+        vi += 1
+    end
+    total_frame = ir_align_up(cur, 16)
+    sub_amt = total_frame
+    if is_ms -> sub_amt = total_frame - 56
+
+    clear(enc.cur_label_offs)
+    li = 0
+    while li < fn_ir.label_count
+        push(enc.cur_label_offs, -1)
+        li += 1
+    end
+
+    func_fix_start = len(enc.fixups)
+
+    # Prologue (entry RSP = 16k + 8 -> after push rbp, rbp = 16k -> after sub_amt, rsp is 16-byte aligned!)
+    x64_push(enc.text, X64_RBP)
+    x64_mov_rr64(enc.text, X64_RBP, X64_RSP)
+    if is_ms
+        x64_push(enc.text, X64_RBX)
+        x64_push(enc.text, X64_RDI)
+        x64_push(enc.text, X64_RSI)
+        x64_push(enc.text, X64_R12)
+        x64_push(enc.text, X64_R13)
+        x64_push(enc.text, X64_R14)
+        x64_push(enc.text, X64_R15)
+    end
+    if sub_amt > 0
+        if is_ms and sub_amt >= 4096
+            # Windows PE32+ / UEFI stack guard-page probe (touch every 4096-byte page without clobbering arg regs)
+            x64_mov_ri32(enc.text, X64_R11, sub_amt)
+            x64_sub_r_imm32(enc.text, X64_RSP, 4096)
+            x64_b(enc.text, 0x48)
+            x64_b(enc.text, 0x85)
+            x64_b(enc.text, 0x04)
+            x64_b(enc.text, 0x24)
+            x64_sub_r_imm32(enc.text, X64_R11, 4096)
+            x64_b(enc.text, 0x49)
+            x64_b(enc.text, 0x81)
+            x64_b(enc.text, 0xFB)
+            x64_u32(enc.text, 4096)
+            x64_b(enc.text, 0x73)
+            x64_b(enc.text, 0xE5)
+            x64_b(enc.text, 0x4C)
+            x64_b(enc.text, 0x29)
+            x64_b(enc.text, 0xDC)
+            x64_b(enc.text, 0x48)
+            x64_b(enc.text, 0x85)
+            x64_b(enc.text, 0x04)
+            x64_b(enc.text, 0x24)
+        else
+            x64_sub_r_imm32(enc.text, X64_RSP, sub_amt)
+        end
+    end
+
+    # Copy incoming parameters into their local slots (only clobbers rax, r10, xmm0!)
+    if is_ms
+        pi = 0
+        while pi < len(fn_ir.params)
+            pr = fn_ir.params[pi]
+            if pr.ty == IrTypeKind.IrF64
+                if pi < 4
+                    x64_movsd_rbp_xmm(enc.text, 0 - slot_offs[pi], pi)
+                else
+                    pdisp = 48 + ((pi - 4) * 8)
+                    x64_mov_r_rbp(enc.text, X64_RAX, pdisp)
+                    x64_mov_rbp_r(enc.text, 0 - slot_offs[pi], X64_RAX)
+                end
+            else
+                if pi < 4
+                    x64_mov_rr64(enc.text, X64_RAX, x64_ms_gpr(pi))
+                else
+                    pdisp = 48 + ((pi - 4) * 8)
+                    x64_mov_r_rbp(enc.text, X64_RAX, pdisp)
+                end
+                x64_normalize_rax(enc.text, pr.ty)
+                x64_lea_r_rbp(enc.text, X64_R10, 0 - slot_offs[pi])
+                x64_store_ind(enc.text, X64_R10, X64_RAX, pr.ty)
+            end
+            pi += 1
+        end
+    else
+        gi = 0
+        xi = 0
+        stk_i = 0
+        pi = 0
+        while pi < len(fn_ir.params)
+            pr = fn_ir.params[pi]
+            if pr.ty == IrTypeKind.IrF64
+                if xi < 8
+                    x64_movsd_rbp_xmm(enc.text, 0 - slot_offs[pi], xi)
+                    xi += 1
+                else
+                    pdisp = 16 + (stk_i * 8)
+                    stk_i += 1
+                    x64_mov_r_rbp(enc.text, X64_RAX, pdisp)
+                    x64_mov_rbp_r(enc.text, 0 - slot_offs[pi], X64_RAX)
+                end
+            else
+                if gi < 6
+                    x64_mov_rr64(enc.text, X64_RAX, x64_sysv_gpr(gi))
+                    gi += 1
+                else
+                    pdisp = 16 + (stk_i * 8)
+                    stk_i += 1
+                    x64_mov_r_rbp(enc.text, X64_RAX, pdisp)
+                end
+                x64_normalize_rax(enc.text, pr.ty)
+                x64_lea_r_rbp(enc.text, X64_R10, 0 - slot_offs[pi])
+                x64_store_ind(enc.text, X64_R10, X64_RAX, pr.ty)
+            end
+            pi += 1
+        end
+    end
+
+    # Emit IR instructions
+    x64_rc_inv_all(enc)
+    vreg_c_gen: int[] = []
+    vreg_c_val: u64[] = []
+    ci = 0
+    while ci < fn_ir.vreg_count
+        push(vreg_c_gen, 0)
+        push(vreg_c_val, 0)
+        ci += 1
+    end
+    cur_gen = 1
+
+    ii = 0
+    while ii < len(fn_ir.insts)
+        ins = fn_ir.insts[ii]
+        if ins.dst >= 0 -> vreg_c_gen[ins.dst] = 0
+        match ins.op
+            case IrOp.IrLabel
+                enc.cur_label_offs[ins.imm] = len(enc.text)
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+            case IrOp.IrJump
+                x64_jmp_fix(enc, X64_FIX_LABEL, ins.imm, "")
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+            case IrOp.IrBranchIfZero
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+                x64_jcc_fix(enc, 0x84, X64_FIX_LABEL, ins.imm)
+            case IrOp.IrConstInt
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_mov_ri64(enc.text, X64_RAX, ins.uval)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                if enc.opt_enabled and ins.dst >= 0
+                    vreg_c_gen[ins.dst] = cur_gen
+                    vreg_c_val[ins.dst] = ins.uval
+                end
+            case IrOp.IrConstFloat
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_lea_r_rip(enc, X64_RAX, X64_FIX_F64, ins.imm, "")
+                x64_load_ind(enc.text, X64_RAX, X64_RAX, IrTypeKind.IrU64)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrConstStr
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_lea_r_rip(enc, X64_RAX, X64_FIX_RODATA, ins.imm, "")
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrConstU16Str
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_lea_r_rip(enc, X64_RAX, X64_FIX_U16STR, ins.imm, "")
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrCopy
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                if ins.ty != IrTypeKind.IrF64
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                end
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrCast
+                from_ty = ins.cmp_ty
+                to_ty = ins.ty
+                if from_ty != IrTypeKind.IrF64 and to_ty == IrTypeKind.IrF64
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_normalize_rax(enc.text, from_ty)
+                    if from_ty == IrTypeKind.IrU64
+                        x64_rc_inv_reg(enc, X64_RCX)
+                        l_u2f_pos = x64_new_rt_lbl(enc)
+                        l_u2f_dn  = x64_new_rt_lbl(enc)
+                        x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+                        x64_jcc_fix(enc, 0x89, X64_FIX_RTLBL, l_u2f_pos)
+                        x64_mov_rr64(enc.text, X64_RCX, X64_RAX)
+                        x64_b(enc.text, 0x48)
+                        x64_b(enc.text, 0xD1)
+                        x64_b(enc.text, 0xE8)                # shr rax, 1
+                        x64_b(enc.text, 0x83)
+                        x64_b(enc.text, 0xE1)
+                        x64_b(enc.text, 1)                   # and ecx, 1
+                        x64_alu_rr64(enc.text, 0x09, X64_RAX, X64_RCX)
+                        x64_cvtsi2sd_r64(enc.text, 0, X64_RAX)
+                        x64_addsd(enc.text, 0, 0)
+                        x64_jmp_fix(enc, X64_FIX_RTLBL, l_u2f_dn, "")
+                        x64_bind_rt_lbl(enc, l_u2f_pos)
+                        x64_cvtsi2sd_r64(enc.text, 0, X64_RAX)
+                        x64_bind_rt_lbl(enc, l_u2f_dn)
+                    else
+                        x64_cvtsi2sd_r64(enc.text, 0, X64_RAX)
+                    end
+                    x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[ins.dst], 0)
+                else if from_ty == IrTypeKind.IrF64 and to_ty != IrTypeKind.IrF64
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if to_ty == IrTypeKind.IrBool
+                        x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                        x64_rc_inv_reg(enc, X64_RAX)
+                        x64_rc_inv_reg(enc, X64_RCX)
+                        x64_mov_ri64(enc.text, X64_RCX, X64_F64_ABS_MASK)
+                        x64_alu_rr64(enc.text, 0x21, X64_RAX, X64_RCX)
+                        x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+                        x64_setcc_al(enc.text, 0x95)
+                        x64_movzx_eax_al(enc.text)
+                    else if to_ty == IrTypeKind.IrU64
+                        x64_rc_inv_reg(enc, X64_RCX)
+                        l_f2u_big = x64_new_rt_lbl(enc)
+                        l_f2u_dn  = x64_new_rt_lbl(enc)
+                        x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                        x64_mov_ri64(enc.text, X64_RCX, X64_F64_TWO63)
+                        x64_movq_xmm_r(enc.text, 1, X64_RCX)
+                        x64_ucomisd(enc.text, 0, 1)
+                        x64_jcc_fix(enc, 0x83, X64_FIX_RTLBL, l_f2u_big) # jae 2^63
+                        x64_cvttsd2si_r64(enc.text, X64_RAX, 0)
+                        x64_jmp_fix(enc, X64_FIX_RTLBL, l_f2u_dn, "")
+                        x64_bind_rt_lbl(enc, l_f2u_big)
+                        x64_subsd(enc.text, 0, 1)
+                        x64_cvttsd2si_r64(enc.text, X64_RAX, 0)
+                        x64_mov_ri64(enc.text, X64_RCX, X64_F64_SIGN_MASK)
+                        x64_alu_rr64(enc.text, 0x31, X64_RAX, X64_RCX) # xor rax, 2^63
+                        x64_bind_rt_lbl(enc, l_f2u_dn)
+                    else
+                        x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                        x64_cvttsd2si_r64(enc.text, X64_RAX, 0)
+                        x64_normalize_rax(enc.text, to_ty)
+                    end
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    if to_ty != IrTypeKind.IrF64
+                        x64_normalize_rax(enc.text, to_ty)
+                        x64_rc_inv_reg(enc, X64_RAX)
+                    end
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                end
+            case IrOp.IrAdd
+                if ins.ty == IrTypeKind.IrF64
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_addsd(enc.text, 0, 1)
+                    x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[ins.dst], 0)
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if vreg_c_val[ins.src2] != 0
+                        x64_alu_r_imm32(enc.text, 0, X64_RAX, vreg_c_val[ins.src2] as int)
+                    end
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if vreg_c_val[ins.src1] != 0
+                        x64_alu_r_imm32(enc.text, 0, X64_RAX, vreg_c_val[ins.src1] as int)
+                    end
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_alu_rr64(enc.text, 0x01, X64_RAX, X64_RCX)
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                end
+            case IrOp.IrSub
+                if ins.ty == IrTypeKind.IrF64
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_subsd(enc.text, 0, 1)
+                    x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[ins.dst], 0)
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if vreg_c_val[ins.src2] != 0
+                        x64_alu_r_imm32(enc.text, 5, X64_RAX, vreg_c_val[ins.src2] as int)
+                    end
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_alu_rr64(enc.text, 0x29, X64_RAX, X64_RCX)
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                end
+            case IrOp.IrMul
+                if ins.ty == IrTypeKind.IrF64
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_mulsd(enc.text, 0, 1)
+                    x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[ins.dst], 0)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_imul_rr64(enc.text, X64_RAX, X64_RCX)
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                end
+            case IrOp.IrDiv
+                if ins.ty == IrTypeKind.IrF64
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_divsd(enc.text, 0, 1)
+                    x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[ins.dst], 0)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_rc_inv_reg(enc, X64_RDX)
+                    if not freestanding
+                        l_dz = x64_new_rt_lbl(enc)
+                        x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+                        x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_dz)
+                        x64_emit_call_panic_raw(enc, enc.panic_div0_off, enc.panic_div0_len)
+                        x64_bind_rt_lbl(enc, l_dz)
+                        if not ir_ty_is_unsigned(ins.ty)
+                            l_ov_ok = x64_new_rt_lbl(enc)
+                            x64_mov_ri64(enc.text, X64_RDX, 0xFFFFFFFFFFFFFFFF)
+                            x64_cmp_rr64(enc.text, X64_RCX, X64_RDX)
+                            x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_ov_ok)
+                            x64_mov_ri64(enc.text, X64_RDX, 0x8000000000000000)
+                            x64_cmp_rr64(enc.text, X64_RAX, X64_RDX)
+                            x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_ov_ok)
+                            x64_emit_call_panic_raw(enc, enc.panic_divov_off, enc.panic_divov_len)
+                            x64_bind_rt_lbl(enc, l_ov_ok)
+                        end
+                    end
+                    if ir_ty_is_unsigned(ins.ty)
+                        x64_xor_rr32(enc.text, X64_RDX, X64_RDX)
+                        x64_b(enc.text, 0x48)
+                        x64_b(enc.text, 0xF7)
+                        x64_b(enc.text, 0xF1)
+                    else
+                        x64_b(enc.text, 0x48)
+                        x64_b(enc.text, 0x99)
+                        x64_b(enc.text, 0x48)
+                        x64_b(enc.text, 0xF7)
+                        x64_b(enc.text, 0xF9)
+                    end
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                end
+            case IrOp.IrMod
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_rc_inv_reg(enc, X64_RDX)
+                if not freestanding
+                    l_mz = x64_new_rt_lbl(enc)
+                    x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+                    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_mz)
+                    x64_emit_call_panic_raw(enc, enc.panic_div0_off, enc.panic_div0_len)
+                    x64_bind_rt_lbl(enc, l_mz)
+                end
+                if ir_ty_is_unsigned(ins.ty)
+                    x64_xor_rr32(enc.text, X64_RDX, X64_RDX)
+                    x64_b(enc.text, 0x48)
+                    x64_b(enc.text, 0xF7)
+                    x64_b(enc.text, 0xF1)
+                    x64_mov_rr64(enc.text, X64_RAX, X64_RDX)
+                else
+                    l_mod_do = x64_new_rt_lbl(enc)
+                    l_mod_dn = x64_new_rt_lbl(enc)
+                    x64_mov_ri64(enc.text, X64_RDX, 0xFFFFFFFFFFFFFFFF)
+                    x64_cmp_rr64(enc.text, X64_RCX, X64_RDX)
+                    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_mod_do)
+                    x64_mov_ri64(enc.text, X64_RDX, 0x8000000000000000)
+                    x64_cmp_rr64(enc.text, X64_RAX, X64_RDX)
+                    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_mod_do)
+                    x64_xor_rr32(enc.text, X64_RAX, X64_RAX)
+                    x64_jmp_fix(enc, X64_FIX_RTLBL, l_mod_dn, "")
+                    x64_bind_rt_lbl(enc, l_mod_do)
+                    x64_b(enc.text, 0x48)
+                    x64_b(enc.text, 0x99)
+                    x64_b(enc.text, 0x48)
+                    x64_b(enc.text, 0xF7)
+                    x64_b(enc.text, 0xF9)
+                    x64_mov_rr64(enc.text, X64_RAX, X64_RDX)
+                    x64_bind_rt_lbl(enc, l_mod_dn)
+                end
+                x64_normalize_rax(enc.text, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrNeg
+                if ins.ty == IrTypeKind.IrF64
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_mov_ri64(enc.text, X64_RAX, X64_F64_SIGN_MASK)
+                    x64_movq_xmm_r(enc.text, 1, X64_RAX)
+                    x64_xorpd(enc.text, 0, 1)
+                    x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[ins.dst], 0)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_b(enc.text, 0x48)
+                    x64_b(enc.text, 0xF7)
+                    x64_b(enc.text, 0xD8)
+                    x64_normalize_rax(enc.text, ins.ty)
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                end
+            case IrOp.IrBitAnd
+                if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_alu_r_imm32(enc.text, 4, X64_RAX, vreg_c_val[ins.src2] as int)
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_alu_r_imm32(enc.text, 4, X64_RAX, vreg_c_val[ins.src1] as int)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_alu_rr64(enc.text, 0x21, X64_RAX, X64_RCX)
+                end
+                x64_normalize_rax(enc.text, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrBitOr
+                if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if vreg_c_val[ins.src2] != 0
+                        x64_alu_r_imm32(enc.text, 1, X64_RAX, vreg_c_val[ins.src2] as int)
+                    end
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if vreg_c_val[ins.src1] != 0
+                        x64_alu_r_imm32(enc.text, 1, X64_RAX, vreg_c_val[ins.src1] as int)
+                    end
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_alu_rr64(enc.text, 0x09, X64_RAX, X64_RCX)
+                end
+                x64_normalize_rax(enc.text, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrBitXor
+                if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if vreg_c_val[ins.src2] != 0
+                        x64_alu_r_imm32(enc.text, 6, X64_RAX, vreg_c_val[ins.src2] as int)
+                    end
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if vreg_c_val[ins.src1] != 0
+                        x64_alu_r_imm32(enc.text, 6, X64_RAX, vreg_c_val[ins.src1] as int)
+                    end
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_alu_rr64(enc.text, 0x31, X64_RAX, X64_RCX)
+                end
+                x64_normalize_rax(enc.text, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrBitNot
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_b(enc.text, 0x48)
+                x64_b(enc.text, 0xF7)
+                x64_b(enc.text, 0xD0)
+                x64_normalize_rax(enc.text, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrShl
+                if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen
+                    sh_m = 63
+                    if ir_ty_size(ins.ty) <= 4 -> sh_m = 31
+                    sh_v = (vreg_c_val[ins.src2] & (sh_m as u64)) as int
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_shift_r_imm8(enc.text, 4, X64_RAX, ins.ty, sh_v)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_size(ins.ty) <= 4
+                        x64_b(enc.text, 0xD3)
+                        x64_b(enc.text, 0xE0)
+                    else
+                        x64_b(enc.text, 0x48)
+                        x64_b(enc.text, 0xD3)
+                        x64_b(enc.text, 0xE0)
+                    end
+                end
+                x64_normalize_rax(enc.text, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrShr
+                sh_ext = 5
+                if ir_ty_is_signed(ins.ty) -> sh_ext = 7
+                if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen
+                    sh_m = 63
+                    if ir_ty_size(ins.ty) <= 4 -> sh_m = 31
+                    sh_v = (vreg_c_val[ins.src2] & (sh_m as u64)) as int
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_shift_r_imm8(enc.text, sh_ext, X64_RAX, ins.ty, sh_v)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.ty)
+                        if ir_ty_size(ins.ty) <= 4
+                            x64_b(enc.text, 0xD3)
+                            x64_b(enc.text, 0xF8)
+                        else
+                            x64_b(enc.text, 0x48)
+                            x64_b(enc.text, 0xD3)
+                            x64_b(enc.text, 0xF8)
+                        end
+                    else
+                        if ir_ty_size(ins.ty) <= 4
+                            x64_b(enc.text, 0xD3)
+                            x64_b(enc.text, 0xE8)
+                        else
+                            x64_b(enc.text, 0x48)
+                            x64_b(enc.text, 0xD3)
+                            x64_b(enc.text, 0xE8)
+                        end
+                    end
+                end
+                x64_normalize_rax(enc.text, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrNot
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+                x64_setcc_al(enc.text, 0x94)
+                x64_movzx_eax_al(enc.text)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrClz64
+                l_clz_z = x64_new_rt_lbl(enc)
+                l_clz_d = x64_new_rt_lbl(enc)
+                x64_rc_load(enc, X64_RCX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_all(enc)
+                x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+                x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_clz_z)
+                x64_b(enc.text, 0x48)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0xBD)
+                x64_b(enc.text, 0xC1) # bsr rax, rcx
+                x64_b(enc.text, 0x48)
+                x64_b(enc.text, 0x83)
+                x64_b(enc.text, 0xF0)
+                x64_b(enc.text, 63)   # xor rax, 63
+                x64_jmp_fix(enc, X64_FIX_RTLBL, l_clz_d, "")
+                x64_bind_rt_lbl(enc, l_clz_z)
+                x64_mov_ri32(enc.text, X64_RAX, 64)
+                x64_bind_rt_lbl(enc, l_clz_d)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrCtz64
+                l_ctz_z = x64_new_rt_lbl(enc)
+                l_ctz_d = x64_new_rt_lbl(enc)
+                x64_rc_load(enc, X64_RCX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_all(enc)
+                x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+                x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_ctz_z)
+                x64_b(enc.text, 0x48)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0xBC)
+                x64_b(enc.text, 0xC1) # bsf rax, rcx
+                x64_jmp_fix(enc, X64_FIX_RTLBL, l_ctz_d, "")
+                x64_bind_rt_lbl(enc, l_ctz_z)
+                x64_mov_ri32(enc.text, X64_RAX, 64)
+                x64_bind_rt_lbl(enc, l_ctz_d)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrPopcnt64
+                # Pure x86_64 Kernighan loop (no SSE4.2 POPCNT required!)
+                l_pc_lp = x64_new_rt_lbl(enc)
+                l_pc_dn = x64_new_rt_lbl(enc)
+                x64_rc_load(enc, X64_RCX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_all(enc)
+                x64_xor_rr32(enc.text, X64_RAX, X64_RAX)
+                x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+                x64_jcc_fix(enc, 0x84, X64_FIX_RTLBL, l_pc_dn)
+                x64_bind_rt_lbl(enc, l_pc_lp)
+                x64_b(enc.text, 0x48)
+                x64_b(enc.text, 0x8D)
+                x64_b(enc.text, 0x51)
+                x64_b(enc.text, 0xFF) # lea rdx, [rcx - 1]
+                x64_alu_rr64(enc.text, 0x21, X64_RCX, X64_RDX) # and rcx, rdx
+                x64_b(enc.text, 0xFF)
+                x64_b(enc.text, 0xC0) # inc eax
+                x64_test_rr64(enc.text, X64_RCX, X64_RCX)
+                x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_pc_lp)
+                x64_bind_rt_lbl(enc, l_pc_dn)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrBswap16
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_b(enc.text, 0x66)
+                x64_b(enc.text, 0xC1)
+                x64_b(enc.text, 0xC0)
+                x64_b(enc.text, 8)    # rol ax, 8
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0xB7)
+                x64_b(enc.text, 0xC0) # movzx eax, ax
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrBswap32
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0xC8) # bswap eax (zero-extends to rax)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrBswap64
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_b(enc.text, 0x48)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0xC8) # bswap rax
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrF32ToF64
+                x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_b(enc.text, 0x66)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0x6E)
+                x64_b(enc.text, 0xC0) # movd xmm0, eax
+                x64_b(enc.text, 0xF3)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0x5A)
+                x64_b(enc.text, 0xC0) # cvtss2sd xmm0, xmm0
+                x64_movsd_rbp_xmm(enc.text, 0 - vreg_offs[ins.dst], 0)
+            case IrOp.IrF64ToF32
+                x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                x64_b(enc.text, 0xF2)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0x5A)
+                x64_b(enc.text, 0xC0) # cvtsd2ss xmm0, xmm0
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_b(enc.text, 0x66)
+                x64_b(enc.text, 0x0F)
+                x64_b(enc.text, 0x7E)
+                x64_b(enc.text, 0xC0) # movd eax, xmm0 (zero-extends to rax)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrEq
+                if ins.cmp_ty == IrTypeKind.IrF64
+                    # NaN-correct: (ZF=1 && PF=0) -> sete al; setnp cl; and al, cl
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_ucomisd(enc.text, 0, 1)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_rc_inv_reg(enc, X64_RCX)
+                    x64_setcc_reg(enc.text, 0x94, X64_RAX) # sete al
+                    x64_setcc_reg(enc.text, 0x9B, X64_RCX) # setnp cl
+                    x64_b(enc.text, 0x20)
+                    x64_b(enc.text, 0xC8) # and al, cl
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src2] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x94)
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src1] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x94)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x94)
+                end
+                x64_movzx_eax_al(enc.text)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrNe
+                if ins.cmp_ty == IrTypeKind.IrF64
+                    # NaN-correct: (ZF=0 || PF=1) -> setne al; setp cl; or al, cl
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_ucomisd(enc.text, 0, 1)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_rc_inv_reg(enc, X64_RCX)
+                    x64_setcc_reg(enc.text, 0x95, X64_RAX) # setne al
+                    x64_setcc_reg(enc.text, 0x9A, X64_RCX) # setp cl
+                    x64_b(enc.text, 0x08)
+                    x64_b(enc.text, 0xC8) # or al, cl
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src2] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x95)
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src1] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x95)
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x95)
+                end
+                x64_movzx_eax_al(enc.text)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrLt
+                if ins.cmp_ty == IrTypeKind.IrF64
+                    # Swap operands: b > a (seta checks CF=0 && ZF=0, NaN-safe!)
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_ucomisd(enc.text, 1, 0)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x97) # seta al
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src2] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9C) # setl
+                    else
+                        x64_setcc_al(enc.text, 0x92) # setb
+                    end
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src1] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9F) # setg
+                    else
+                        x64_setcc_al(enc.text, 0x97) # seta
+                    end
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9C) # setl
+                    else
+                        x64_setcc_al(enc.text, 0x92) # setb
+                    end
+                end
+                x64_movzx_eax_al(enc.text)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrLe
+                if ins.cmp_ty == IrTypeKind.IrF64
+                    # Swap operands: b >= a (setae checks CF=0, NaN-safe!)
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_ucomisd(enc.text, 1, 0)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x93) # setae al
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src2] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9E) # setle
+                    else
+                        x64_setcc_al(enc.text, 0x96) # setbe
+                    end
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src1] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9D) # setge
+                    else
+                        x64_setcc_al(enc.text, 0x93) # setae
+                    end
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9E) # setle
+                    else
+                        x64_setcc_al(enc.text, 0x96) # setbe
+                    end
+                end
+                x64_movzx_eax_al(enc.text)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrGt
+                if ins.cmp_ty == IrTypeKind.IrF64
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_ucomisd(enc.text, 0, 1)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x97) # seta al (NaN-safe!)
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src2] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9F) # setg
+                    else
+                        x64_setcc_al(enc.text, 0x97) # seta
+                    end
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src1] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9C) # setl
+                    else
+                        x64_setcc_al(enc.text, 0x92) # setb
+                    end
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9F) # setg
+                    else
+                        x64_setcc_al(enc.text, 0x97) # seta
+                    end
+                end
+                x64_movzx_eax_al(enc.text)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrGe
+                if ins.cmp_ty == IrTypeKind.IrF64
+                    x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    x64_movsd_xmm_rbp(enc.text, 1, 0 - vreg_offs[ins.src2])
+                    x64_ucomisd(enc.text, 0, 1)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    x64_setcc_al(enc.text, 0x93) # setae al (NaN-safe!)
+                else if enc.opt_enabled and vreg_c_gen[ins.src2] == cur_gen and x64_fits_i32(vreg_c_val[ins.src2])
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src2] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9D) # setge
+                    else
+                        x64_setcc_al(enc.text, 0x93) # setae
+                    end
+                else if enc.opt_enabled and vreg_c_gen[ins.src1] == cur_gen and x64_fits_i32(vreg_c_val[ins.src1])
+                    x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_alu_r_imm32(enc.text, 7, X64_RAX, vreg_c_val[ins.src1] as int)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9E) # setle
+                    else
+                        x64_setcc_al(enc.text, 0x96) # setbe
+                    end
+                else
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_rc_load(enc, X64_RCX, ins.src2, 0 - vreg_offs[ins.src2])
+                    x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+                    x64_rc_inv_reg(enc, X64_RAX)
+                    if ir_ty_is_signed(ins.cmp_ty)
+                        x64_setcc_al(enc.text, 0x9D) # setge
+                    else
+                        x64_setcc_al(enc.text, 0x93) # setae
+                    end
+                end
+                x64_movzx_eax_al(enc.text)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrAddrOfLocal
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_lea_r_rbp(enc.text, X64_RAX, 0 - slot_offs[ins.imm])
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrAddrOfGlobal
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_lea_r_rip(enc, X64_RAX, X64_FIX_GLOBAL, ins.imm, "")
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrAddrOfFunc
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_lea_r_rip(enc, X64_RAX, X64_FIX_FUNC, -1, ins.name)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrLoad
+                x64_rc_load(enc, X64_RCX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_inv_reg(enc, X64_RAX)
+                x64_load_ind(enc.text, X64_RAX, X64_RCX, ins.ty)
+                x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+            case IrOp.IrStore
+                x64_rc_load(enc, X64_RCX, ins.src1, 0 - vreg_offs[ins.src1])
+                x64_rc_load(enc, X64_RAX, ins.src2, 0 - vreg_offs[ins.src2])
+                x64_store_ind(enc.text, X64_RCX, X64_RAX, ins.ty)
+            case IrOp.IrMemcpy
+                x64_rc_inv_all(enc)
+                x64_mov_r_rbp(enc.text, X64_RDI, 0 - vreg_offs[ins.src1])
+                x64_mov_r_rbp(enc.text, X64_RSI, 0 - vreg_offs[ins.src2])
+                x64_mov_ri32(enc.text, X64_RCX, ins.imm)
+                x64_b(enc.text, 0xFC)
+                x64_b(enc.text, 0xF3)
+                x64_b(enc.text, 0xA4)
+            case IrOp.IrMemzero
+                x64_rc_inv_all(enc)
+                x64_mov_r_rbp(enc.text, X64_RDI, 0 - vreg_offs[ins.src1])
+                x64_xor_rr32(enc.text, X64_RAX, X64_RAX)
+                x64_mov_ri32(enc.text, X64_RCX, ins.imm)
+                x64_b(enc.text, 0xFC)
+                x64_b(enc.text, 0xF3)
+                x64_b(enc.text, 0xAA)
+            case IrOp.IrCheckNull
+                if not freestanding
+                    l_nn_ok = x64_new_rt_lbl(enc)
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    x64_test_rr64(enc.text, X64_RAX, X64_RAX)
+                    x64_jcc_fix(enc, 0x85, X64_FIX_RTLBL, l_nn_ok)
+                    x64_emit_call_panic_raw(enc, enc.panic_null_off, enc.panic_null_len)
+                    x64_bind_rt_lbl(enc, l_nn_ok)
+                end
+            case IrOp.IrCheckBounds
+                if not freestanding
+                    l_bn_ok = x64_new_rt_lbl(enc)
+                    x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                    if enc.opt_enabled and ins.imm >= 0 and ins.imm <= 0x7FFFFFFF
+                        x64_alu_r_imm32(enc.text, 7, X64_RAX, ins.imm)
+                    else
+                        x64_rc_inv_reg(enc, X64_RCX)
+                        x64_mov_ri64(enc.text, X64_RCX, ins.imm as u64)
+                        x64_cmp_rr64(enc.text, X64_RAX, X64_RCX)
+                    end
+                    x64_jcc_fix(enc, 0x82, X64_FIX_RTLBL, l_bn_ok) # jb (unsigned < N catches < 0 AND >= N!)
+                    x64_emit_call_panic_raw(enc, enc.panic_oob_off, enc.panic_oob_len)
+                    x64_bind_rt_lbl(enc, l_bn_ok)
+                end
+            case IrOp.IrPanic
+                x64_rc_inv_all(enc)
+                if not freestanding
+                    x64_emit_call_panic_vreg(enc, 0 - vreg_offs[ins.src1], ins.imm)
+                else
+                    x64_ud2(enc.text)
+                end
+            case IrOp.IrCall
+                x64_emit_call_seq(enc, ins.call_abi, false, ins.name, 0, ins.args, ins.arg_tys, vreg_offs, ins.dst, ins.ty)
+                x64_rc_inv_all(enc)
+                if ins.dst >= 0 and ins.ty != IrTypeKind.IrF64 -> x64_rc_set(enc, X64_RAX, ins.dst)
+            case IrOp.IrCallIndirect
+                x64_emit_call_seq(enc, ins.call_abi, true, "", 0 - vreg_offs[ins.src1], ins.args, ins.arg_tys, vreg_offs, ins.dst, ins.ty)
+                x64_rc_inv_all(enc)
+                if ins.dst >= 0 and ins.ty != IrTypeKind.IrF64 -> x64_rc_set(enc, X64_RAX, ins.dst)
+            case IrOp.IrRet
+                if ins.src1 >= 0
+                    if fn_ir.ret_ty == IrTypeKind.IrF64
+                        x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                    else
+                        x64_rc_load(enc, X64_RAX, ins.src1, 0 - vreg_offs[ins.src1])
+                        if not fn_ir.has_sret -> x64_normalize_rax(enc.text, fn_ir.ret_ty)
+                    end
+                end
+                x64_emit_epilogue(enc, is_ms)
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+            case IrOp.IrShowInt
+                x64_rc_inv_all(enc)
+                flags = 0
+                if ins.imm != 0 -> flags = flags | 1
+                if ir_ty_is_unsigned(ins.cmp_ty) -> flags = flags | 2
+                if enc.is_win64
+                    x64_mov_r_rbp(enc.text, X64_RCX, 0 - vreg_offs[ins.src1])
+                    x64_mov_ri32(enc.text, X64_RDX, flags)
+                    x64_sub_r_imm32(enc.text, X64_RSP, 32)
+                    x64_call_fix(enc, "_fl_rt_show_int")
+                    x64_add_r_imm32(enc.text, X64_RSP, 32)
+                else
+                    x64_mov_r_rbp(enc.text, X64_RDI, 0 - vreg_offs[ins.src1])
+                    x64_mov_ri32(enc.text, X64_RSI, flags)
+                    x64_call_fix(enc, "_fl_rt_show_int")
+                end
+            case IrOp.IrShowFloat
+                x64_rc_inv_all(enc)
+                x64_movsd_xmm_rbp(enc.text, 0, 0 - vreg_offs[ins.src1])
+                if enc.is_win64
+                    x64_mov_ri32(enc.text, X64_RDX, ins.imm)
+                    x64_sub_r_imm32(enc.text, X64_RSP, 32)
+                    x64_call_fix(enc, "_fl_rt_show_float")
+                    x64_add_r_imm32(enc.text, X64_RSP, 32)
+                else
+                    x64_mov_ri32(enc.text, X64_RDI, ins.imm)
+                    x64_call_fix(enc, "_fl_rt_show_float")
+                end
+            case IrOp.IrShowStr
+                x64_rc_inv_all(enc)
+                if enc.is_win64
+                    x64_mov_r_rbp(enc.text, X64_RCX, 0 - vreg_offs[ins.src1])
+                    x64_mov_ri32(enc.text, X64_RDX, ins.imm)
+                    x64_sub_r_imm32(enc.text, X64_RSP, 32)
+                    x64_call_fix(enc, "_fl_rt_show_str")
+                    x64_add_r_imm32(enc.text, X64_RSP, 32)
+                else
+                    x64_mov_r_rbp(enc.text, X64_RDI, 0 - vreg_offs[ins.src1])
+                    x64_mov_ri32(enc.text, X64_RSI, ins.imm)
+                    x64_call_fix(enc, "_fl_rt_show_str")
+                end
+            case IrOp.IrShowBool
+                x64_rc_inv_all(enc)
+                if enc.is_win64
+                    x64_mov_r_rbp(enc.text, X64_RCX, 0 - vreg_offs[ins.src1])
+                    x64_mov_ri32(enc.text, X64_RDX, ins.imm)
+                    x64_sub_r_imm32(enc.text, X64_RSP, 32)
+                    x64_call_fix(enc, "_fl_rt_show_bool")
+                    x64_add_r_imm32(enc.text, X64_RSP, 32)
+                else
+                    x64_mov_r_rbp(enc.text, X64_RDI, 0 - vreg_offs[ins.src1])
+                    x64_mov_ri32(enc.text, X64_RSI, ins.imm)
+                    x64_call_fix(enc, "_fl_rt_show_bool")
+                end
+            case IrOp.IrShowNl
+                x64_rc_inv_all(enc)
+                if enc.is_win64
+                    x64_sub_r_imm32(enc.text, X64_RSP, 32)
+                    x64_call_fix(enc, "_fl_rt_show_nl")
+                    x64_add_r_imm32(enc.text, X64_RSP, 32)
+                else
+                    x64_call_fix(enc, "_fl_rt_show_nl")
+                end
+            case IrOp.IrSyscall6
+                x64_rc_inv_all(enc)
+                x64_mov_r_rbp(enc.text, X64_RAX, 0 - vreg_offs[ins.src1])
+                x64_mov_r_rbp(enc.text, X64_RDI, 0 - vreg_offs[ins.args[0]])
+                x64_mov_r_rbp(enc.text, X64_RSI, 0 - vreg_offs[ins.args[1]])
+                x64_mov_r_rbp(enc.text, X64_RDX, 0 - vreg_offs[ins.args[2]])
+                x64_mov_r_rbp(enc.text, X64_R10, 0 - vreg_offs[ins.args[3]])
+                x64_mov_r_rbp(enc.text, X64_R8,  0 - vreg_offs[ins.args[4]])
+                x64_mov_r_rbp(enc.text, X64_R9,  0 - vreg_offs[ins.args[5]])
+                x64_syscall(enc.text)
+                if ins.dst >= 0
+                    x64_rc_store(enc, X64_RAX, ins.dst, 0 - vreg_offs[ins.dst])
+                end
+            case IrOp.IrSetjmp
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+                x64_mov_r_rbp(enc.text, X64_RCX, 0 - vreg_offs[ins.src1])
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 0,  X64_RBX)
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 8,  X64_RBP)
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 16, X64_R12)
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 24, X64_R13)
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 32, X64_R14)
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 40, X64_R15)
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 48, X64_RSP)
+                x64_lea_r_rip(enc, X64_RAX, X64_FIX_LABEL, ins.imm, "")
+                x64_mov_mem_disp8_r(enc.text, X64_RCX, 56, X64_RAX)
+                if enc.is_win64
+                    x64_mov_mem_disp8_r(enc.text, X64_RCX, 72, X64_RSI)
+                    x64_mov_mem_disp8_r(enc.text, X64_RCX, 80, X64_RDI)
+                end
+                x64_xor_rr32(enc.text, X64_RAX, X64_RAX)
+                enc.cur_label_offs[ins.imm] = len(enc.text)
+                x64_mov_rbp_r(enc.text, 0 - vreg_offs[ins.dst], X64_RAX)
+            case IrOp.IrLongjmp
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+                x64_mov_r_rbp(enc.text, X64_RCX, 0 - vreg_offs[ins.src1])
+                x64_mov_r_mem_disp8(enc.text, X64_RBX, X64_RCX, 0)
+                x64_mov_r_mem_disp8(enc.text, X64_RBP, X64_RCX, 8)
+                x64_mov_r_mem_disp8(enc.text, X64_R12, X64_RCX, 16)
+                x64_mov_r_mem_disp8(enc.text, X64_R13, X64_RCX, 24)
+                x64_mov_r_mem_disp8(enc.text, X64_R14, X64_RCX, 32)
+                x64_mov_r_mem_disp8(enc.text, X64_R15, X64_RCX, 40)
+                x64_mov_r_mem_disp8(enc.text, X64_RSP, X64_RCX, 48)
+                if enc.is_win64
+                    x64_mov_r_mem_disp8(enc.text, X64_RSI, X64_RCX, 72)
+                    x64_mov_r_mem_disp8(enc.text, X64_RDI, X64_RCX, 80)
+                end
+                x64_mov_ri32(enc.text, X64_RAX, 1)
+                x64_b(enc.text, 0xFF)
+                x64_b(enc.text, 0x61)
+                x64_b(enc.text, 56) # jmp [rcx + 56]
+            case IrOp.IrAsmSimple
+                if len(ins.name) > 0 -> x64_emit_asm_simple(enc.text, ins.name)
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+            case IrOp.IrAsmExt
+                x64_emit_asm_ext(enc, asm_ext[ins.imm], vreg_offs)
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+            case IrOp.IrTrap
+                x64_ud2(enc.text)
+                x64_rc_inv_all(enc)
+                cur_gen += 1
+        end
+        ii += 1
+    end
+
+    # Patch local IR label branches emitted within this function
+    fi = func_fix_start
+    while fi < len(enc.fixups)
+        fx = enc.fixups[fi]
+        if fx.kind == X64_FIX_LABEL
+            tgt = enc.cur_label_offs[fx.target_id]
+            rel = tgt - fx.next_off
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        end
+        fi += 1
+    end
+
+    x64_add_sym(enc, fn_ir.name, fn_ir.export_name, fn_start, len(enc.text) - fn_start, true)
+end
+
+# ---- Top-Level Compilation Entry Point ----
+
+fn x64_compile_ex_opt(ir: IrProgram, fmt: int, opt_enabled: bool, diag: DiagState) -> X64CodeResult
+    empty_t: u8[] = []
+    empty_r: u8[] = []
+    empty_d: u8[] = []
+    empty_f: X64Fixup[] = []
+    empty_df: X64DataFixup[] = []
+    empty_s: X64Sym[] = []
+    empty_sh: int[] = []
+    empty_gs: X64GlobalSym[] = []
+    empty_ro: int[] = []
+    empty_uo: int[] = []
+    empty_fo: int[] = []
+    empty_gb: bool[] = []
+    empty_go: int[] = []
+    empty_lo: int[] = []
+    empty_rt: int[] = []
+    empty_rel: u32[] = []
+
+    is_pe = (fmt == X64_FMT_PE_WIN64) or (fmt == X64_FMT_PE_UEFI64)
+    is_win64 = (fmt == X64_FMT_PE_WIN64)
+
+    base_v: u64 = X64_HOSTED_BASE
+    if fmt == X64_FMT_PE_WIN64
+        base_v = X64_PE_WIN_BASE
+    else if fmt == X64_FMT_PE_UEFI64
+        base_v = X64_PE_UEFI_BASE
+    else if ir.freestanding
+        base_v = X64_FREE_BASE
+    end
+
+    reg_vr: int[] = []
+    rvi = 0
+    while rvi < 16
+        push(reg_vr, -1)
+        rvi += 1
+    end
+    enc = X64Encoder(fmt, is_win64, ir.freestanding, opt_enabled, reg_vr, empty_t, empty_r, empty_d, empty_f, empty_df, empty_s, empty_sh, 0, empty_gs, empty_ro, empty_uo, empty_fo, empty_gb, empty_go, 0, 0, empty_lo, empty_rt, base_v, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    # 1. Lay out .rodata (UTF-8 strings, panic strings, UTF-16LE strings, 8-byte aligned f64 constants)
+    si = 0
+    while si < len(ir.rodata_strs)
+        push(enc.rodata_offs, x64_rodata_append_cstr(enc, ir.rodata_strs[si]))
+        si += 1
+    end
+    if not ir.freestanding
+        enc.panic_prefix_off = x64_rodata_append_cstr(enc, "Error: ")
+        enc.panic_nl_off     = x64_rodata_append_cstr(enc, "\n")
+        enc.panic_null_off   = x64_rodata_append_cstr(enc, "null pointer dereference")
+        enc.panic_null_len   = 24
+        enc.panic_oob_off    = x64_rodata_append_cstr(enc, "Index out of bounds")
+        enc.panic_oob_len    = 19
+        enc.panic_div0_off   = x64_rodata_append_cstr(enc, "Division by zero")
+        enc.panic_div0_len   = 16
+        enc.panic_divov_off  = x64_rodata_append_cstr(enc, "Integer division overflow")
+        enc.panic_divov_len  = 25
+    end
+    if len(ir.rodata_u16s) > 0
+        x64_pad(enc.rodata, 2, 0)
+        ui = 0
+        while ui < len(ir.rodata_u16s)
+            push(enc.rodata_u16_offs, len(enc.rodata))
+            units = ir.rodata_u16s[ui].units
+            uk = 0
+            while uk < len(units)
+                x64_u16(enc.rodata, units[uk] as int)
+                uk += 1
+            end
+            ui += 1
+        end
+    end
+    if len(ir.rodata_f64s) > 0
+        x64_pad(enc.rodata, 8, 0)
+        fi = 0
+        while fi < len(ir.rodata_f64s)
+            push(enc.rodata_f64_offs, len(enc.rodata))
+            x64_u64(enc.rodata, ir.rodata_f64s[fi])
+            fi += 1
+        end
+    end
+
+    # 2. Lay out .data and .bss globals
+    bss_cur = 0
+    gi = 0
+    while gi < len(ir.globals)
+        g = ir.globals[gi]
+        if g.is_bss
+            bss_cur = ir_align_up(bss_cur, g.align)
+            push(enc.global_is_bss, true)
+            push(enc.global_offs, bss_cur)
+            if len(g.export_name) > 0
+                push(enc.global_syms, X64GlobalSym(g.export_name, true, bss_cur, g.size))
+            end
+            bss_cur += g.size
+        else
+            x64_pad(enc.data, g.align, 0)
+            doff = len(enc.data)
+            push(enc.global_is_bss, false)
+            push(enc.global_offs, doff)
+            if len(g.export_name) > 0
+                push(enc.global_syms, X64GlobalSym(g.export_name, false, doff, g.size))
+            end
+            if g.ptr_table_idx >= 0
+                pt = ir.ptr_tables[g.ptr_table_idx]
+                pt_off = doff
+                if pt.has_tname
+                    push(enc.data_fixups, X64DataFixup(X64_DFIX_STR, pt_off, pt.tname_str_idx, ""))
+                    x64_u64(enc.data, 0)
+                    pt_off += 8
+                end
+                x64_u64(enc.data, pt.tid)
+                pt_off += 8
+                pfi = 0
+                while pfi < len(pt.fn_names)
+                    push(enc.data_fixups, X64DataFixup(X64_DFIX_FUNC, pt_off, -1, pt.fn_names[pfi]))
+                    x64_u64(enc.data, 0)
+                    pt_off += 8
+                    pfi += 1
+                end
+            else if len(g.init_func_name) > 0
+                push(enc.data_fixups, X64DataFixup(X64_DFIX_FUNC, doff, -1, g.init_func_name))
+                x64_u64(enc.data, 0)
+            else if g.init_u16_idx >= 0
+                push(enc.data_fixups, X64DataFixup(X64_DFIX_U16STR, doff, g.init_u16_idx, ""))
+                x64_u64(enc.data, 0)
+            else if g.init_str_idx >= 0
+                push(enc.data_fixups, X64DataFixup(X64_DFIX_STR, doff, g.init_str_idx, ""))
+                x64_u64(enc.data, 0)
+            else
+                if g.size == 1
+                    x64_b(enc.data, (g.init_uval & 255) as int)
+                else if g.size == 2
+                    x64_u16(enc.data, (g.init_uval & 65535) as int)
+                else if g.size == 4
+                    x64_u32(enc.data, (g.init_uval & 0xFFFFFFFF) as int)
+                else
+                    x64_u64(enc.data, g.init_uval)
+                    bi = 8
+                    while bi < g.size
+                        x64_b(enc.data, 0)
+                        bi += 1
+                    end
+                end
+            end
+        end
+        gi += 1
+    end
+    enc.bss_size = bss_cur
+    enc.bss_rel_off = ir_align_up(len(enc.data), 8)
+    enc.has_rw_seg = (len(enc.data) > 0) or (enc.bss_size > 0)
+
+    # 3. Emit hosted runtime (if not freestanding)
+    if not ir.freestanding
+        entry_is_void = false
+        fi = 0
+        while fi < len(ir.funcs)
+            if not ir.funcs[fi].is_extern and ir.funcs[fi].name == ir.entry_func
+                entry_is_void = ir.funcs[fi].is_void
+                break
+            end
+            fi += 1
+        end
+        argc_gid = -1
+        argv_gid = -1
+        envp_gid = -1
+        if not is_win64
+            gi2 = 0
+            while gi2 < len(ir.globals)
+                gn = ir.globals[gi2].name
+                if gn == "_fl_rt_argc" -> argc_gid = gi2
+                if gn == "_fl_rt_argv" -> argv_gid = gi2
+                if gn == "_fl_rt_envp" -> envp_gid = gi2
+                gi2 += 1
+            end
+        end
+        x64_emit_hosted_runtime(enc, ir.entry_func, entry_is_void, argc_gid, argv_gid, envp_gid)
+    end
+
+    # 4. Pass 1: Emit all IR functions
+    fi = 0
+    while fi < len(ir.funcs)
+        x64_emit_func(enc, ir.funcs[fi], ir.freestanding, ir.asm_ext)
+        fi += 1
+    end
+
+    # 5. Finalize section offsets & virtual addresses (text length is now fixed!)
+    if is_pe
+        enc.text_off = 0x400
+        text_rva = 0x1000
+        enc.text_vaddr = enc.base_vaddr + (text_rva as u64)
+        text_virt = len(enc.text)
+        if text_virt == 0 -> text_virt = 1
+        cur_rva = ir_align_up(text_rva + text_virt, X64_PAGE_SIZE)
+
+        enc.rodata_off = 0
+        enc.rodata_vaddr = enc.base_vaddr + (cur_rva as u64)
+        if len(enc.rodata) > 0
+            enc.rodata_vaddr = enc.base_vaddr + (cur_rva as u64)
+            cur_rva = ir_align_up(cur_rva + len(enc.rodata), X64_PAGE_SIZE)
+        end
+
+        enc.data_off = 0
+        enc.data_vaddr = enc.base_vaddr + (cur_rva as u64)
+        enc.bss_vaddr = enc.data_vaddr
+        if len(enc.data) > 0
+            rw_vsize = len(enc.data)
+            if enc.bss_size > 0
+                rw_vsize = enc.bss_rel_off + enc.bss_size
+                enc.bss_vaddr = enc.data_vaddr + (enc.bss_rel_off as u64)
+            end
+            cur_rva = ir_align_up(cur_rva + rw_vsize, X64_PAGE_SIZE)
+        else if enc.bss_size > 0
+            enc.bss_rel_off = 0
+            enc.bss_vaddr = enc.base_vaddr + (cur_rva as u64)
+            cur_rva = ir_align_up(cur_rva + enc.bss_size, X64_PAGE_SIZE)
+        end
+
+        if is_win64
+            enc.idata_rva = cur_rva as u64
+        end
+    else
+        phnum = 1
+        if enc.has_rw_seg -> phnum = 2
+        headers_size = 64 + (phnum * 56)
+        enc.text_off = ir_align_up(headers_size, 16)
+        enc.text_vaddr = enc.base_vaddr + (enc.text_off as u64)
+        text_end = enc.text_off + len(enc.text)
+        enc.rodata_off = ir_align_up(text_end, 8)
+        enc.rodata_vaddr = enc.base_vaddr + (enc.rodata_off as u64)
+        text_rodata_end = enc.rodata_off + len(enc.rodata)
+        enc.data_off = ir_align_up(text_rodata_end, X64_PAGE_SIZE)
+        enc.data_vaddr = enc.base_vaddr + (enc.data_off as u64)
+        enc.bss_vaddr = enc.data_vaddr + (enc.bss_rel_off as u64)
+    end
+
+    # 6. Pass 2: Patch all calls, runtime labels, RIP-relative refs, and IAT calls
+    xi = 0
+    while xi < len(enc.fixups)
+        fx = enc.fixups[xi]
+        if fx.kind == X64_FIX_LABEL
+            xi += 1
+            continue
+        end
+        if fx.kind == X64_FIX_RTLBL
+            tgt = enc.rt_label_offs[fx.target_id]
+            rel = tgt - fx.next_off
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        else if fx.kind == X64_FIX_FUNC
+            tgt = x64_find_sym(enc, fx.target_name)
+            if tgt < 0
+                diag_error(diag, "", 0, 0, "Internal x86_64 error: unresolved symbol '{fx.target_name}'")
+                return X64CodeResult(false, ir.freestanding, fmt, base_v, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, empty_rel, empty_t, empty_r, empty_d, empty_s, empty_gs)
+            end
+            rel = tgt - fx.next_off
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        else if fx.kind == X64_FIX_RODATA
+            ro_off = 0
+            if fx.target_id < 0
+                ro_off = -1 - fx.target_id
+            else
+                ro_off = enc.rodata_offs[fx.target_id]
+            end
+            tgt_v = enc.rodata_vaddr + (ro_off as u64)
+            next_v = enc.text_vaddr + (fx.next_off as u64)
+            rel = (tgt_v - next_v) as int
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        else if fx.kind == X64_FIX_U16STR
+            tgt_v = enc.rodata_vaddr + (enc.rodata_u16_offs[fx.target_id] as u64)
+            next_v = enc.text_vaddr + (fx.next_off as u64)
+            rel = (tgt_v - next_v) as int
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        else if fx.kind == X64_FIX_F64
+            tgt_v = enc.rodata_vaddr + (enc.rodata_f64_offs[fx.target_id] as u64)
+            next_v = enc.text_vaddr + (fx.next_off as u64)
+            rel = (tgt_v - next_v) as int
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        else if fx.kind == X64_FIX_GLOBAL
+            gid = fx.target_id
+            tgt_v: u64 = 0
+            if enc.global_is_bss[gid]
+                tgt_v = enc.bss_vaddr + (enc.global_offs[gid] as u64)
+            else
+                tgt_v = enc.data_vaddr + (enc.global_offs[gid] as u64)
+            end
+            next_v = enc.text_vaddr + (fx.next_off as u64)
+            rel = (tgt_v - next_v) as int
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        else if fx.kind == X64_FIX_IAT
+            iat_slot_v = enc.base_vaddr + enc.idata_rva + ((X64_PE_IAT_REL_OFF + fx.target_id * 8) as u64)
+            next_v = enc.text_vaddr + (fx.next_off as u64)
+            rel = (iat_slot_v - next_v) as int
+            x64_patch_i32(enc.text, fx.patch_off, rel)
+        end
+        xi += 1
+    end
+
+    # Patch pointers in .data (and record DIR64 base relocations for PE32+)
+    reloc_rvas: u32[] = []
+    di = 0
+    while di < len(enc.data_fixups)
+        df = enc.data_fixups[di]
+        sv: u64 = 0
+        if df.kind == X64_DFIX_STR
+            sv = enc.rodata_vaddr + (enc.rodata_offs[df.target_id] as u64)
+        else if df.kind == X64_DFIX_U16STR
+            sv = enc.rodata_vaddr + (enc.rodata_u16_offs[df.target_id] as u64)
+        else if df.kind == X64_DFIX_FUNC
+            ftgt = x64_find_sym(enc, df.target_name)
+            if ftgt < 0
+                diag_error(diag, "", 0, 0, "Internal x86_64 error: unresolved data symbol '{df.target_name}'")
+                return X64CodeResult(false, ir.freestanding, fmt, base_v, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, empty_rel, empty_t, empty_r, empty_d, empty_s, empty_gs)
+            end
+            sv = enc.text_vaddr + (ftgt as u64)
+        end
+        x64_patch_u64(enc.data, df.data_off, sv)
+        if is_pe
+            slot_rva = (enc.data_vaddr - enc.base_vaddr) + (df.data_off as u64)
+            push(reloc_rvas, slot_rva as u32)
+        end
+        di += 1
+    end
+
+    # Resolve entry point virtual address
+    entry_sym = "_start"
+    if ir.freestanding -> entry_sym = ir.entry_func
+    entry_off = x64_find_sym(enc, entry_sym)
+    if entry_off < 0
+        diag_error(diag, "", 0, 0, "Internal x86_64 error: missing entry symbol '{entry_sym}'")
+        return X64CodeResult(false, ir.freestanding, fmt, base_v, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, empty_rel, empty_t, empty_r, empty_d, empty_s, empty_gs)
+    end
+    entry_v = enc.text_vaddr + (entry_off as u64)
+
+    return X64CodeResult(true, ir.freestanding, fmt, enc.base_vaddr, enc.text_off, enc.text_vaddr, entry_v, enc.rodata_off, enc.rodata_vaddr, enc.data_off, enc.data_vaddr, enc.bss_vaddr, enc.bss_size, enc.has_rw_seg, enc.idata_rva, reloc_rvas, enc.text, enc.rodata, enc.data, enc.syms, enc.global_syms)
+end
+
+fn x64_compile_ex(ir: IrProgram, fmt: int, diag: DiagState) -> X64CodeResult
+    return x64_compile_ex_opt(ir, fmt, true, diag)
+end
+
+fn x64_compile(ir: IrProgram, diag: DiagState) -> X64CodeResult
+    return x64_compile_ex_opt(ir, X64_FMT_ELF64, true, diag)
+end
